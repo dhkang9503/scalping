@@ -75,18 +75,44 @@ jobs:
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" '
             set -eu
-            systemctl show scalping.service -p ActiveState,SubState,MainPID,WorkingDirectory --no-pager
-            sudo -n journalctl -u scalping.service --since "2026-12-04 13:50:00 UTC" --utc --no-pager -o short-iso -g "rotation_tp|rotation_exit|stop_exit|protective_stop|recovery_stop|reentry|recovery_exit|stop_unfilled|conditional_trigger_rejected|order_rejected|profit_cancel_pending|sync_paused|order_partially_filled|Bitget market/account streams are ready"
-            python3 - "$HOME/scalping/data/state-bitget-live.sqlite3"
+            sudo -n journalctl -u scalping.service --since "2026-12-04 13:50:00 UTC" --until "2026-12-04 23:30:25 UTC" --utc --no-pager -o short-iso -g "trade_event|Bitget market/account streams are ready"
+            release=$(systemctl show scalping.service -p WorkingDirectory --value)
+            sudo -n systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
+              --property="WorkingDirectory=$release" --property="EnvironmentFile=$HOME/scalping/.env" \
+              "$release/.venv/bin/python" -
           ' <<'PY' | gzip -c | openssl cms -encrypt -stream -binary -aes256 -outform DER "$cert" | base64 -w 76 | sed 's/^/SCALPER_DIAG /'
+          import asyncio
+          from datetime import datetime
           import json
-          from pathlib import Path
-          import sqlite3
-          import sys
-          path = Path(sys.argv[1])
-          if path.is_file():
-              with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
-                  row = db.execute("SELECT value FROM state WHERE key = ?", ("engine",)).fetchone()
-                  if row:
-                      print("LIVE_STATE " + json.dumps(json.loads(row[0]), ensure_ascii=False))
+          import aiohttp
+          from scalper.bitget import Bitget, MARKET, MIX
+          from scalper.settings import Environment
+          
+          async def load_fills():
+              timeout = aiohttp.ClientTimeout(total=8)
+              async with aiohttp.ClientSession(timeout=timeout) as session:
+                  client = Bitget(session, Environment.read())
+                  await client.sync_clock()
+                  start, end = (int(datetime.fromisoformat(value).timestamp() * 1000) for value in
+                                ("2026-12-04T13:50:00+00:00", "2026-12-04T23:30:25+00:00"))
+                  page = {**MARKET, "startTime": str(start), "endTime": str(end), "limit": "100"}
+                  seen = set()
+                  while True:
+                      response = await client.req("GET", MIX + "/order/fill-history", **page)
+                      rows = (response or {}).get("fillList") or []
+                      for row in rows:
+                          key = row.get("tradeId")
+                          if key not in seen:
+                              print("FILL_HISTORY " + json.dumps(row, ensure_ascii=False))
+                              seen.add(key)
+                      cursor = (response or {}).get("endId")
+                      if len(rows) < 100 or not cursor or page.get("idLessThan") == str(cursor):
+                          break
+                      page["idLessThan"] = str(cursor)
+                  print("FILL_COUNT " + str(len(seen)))
+          
+          try:
+              asyncio.run(load_fills())
+          except Exception as exc:
+              print("FILL_READ_FAILURE " + type(exc).__name__ + " " + str(getattr(exc, "code", "")))
           PY
