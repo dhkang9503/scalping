@@ -1,9 +1,12 @@
+import asyncio
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from scalper.__main__ import main, notify_when_ready
 from scalper.binance import ExchangeError
 from scalper.engine import Engine
 from scalper.settings import Store
@@ -224,3 +227,29 @@ class RecoveryPriceTests(unittest.TestCase):
             target = recovery_price(entry, direction, qty, loss, entry * qty * fee, fee, D(0))
             net = direction * qty * (target - entry) - (target + entry) * qty * fee
             self.assertAlmostEqual(net, loss, places=12)
+
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_systemd_notification_waits_for_feeds(self):
+        engine = type("EngineState", (), {"ready": False, "candles": {1: True},
+                                          "fresh_quote": lambda self: True})()
+        with patch.dict(os.environ, {"NOTIFY_SOCKET": "@notify"}):
+            with patch("scalper.__main__.socket.socket") as client:
+                task = asyncio.create_task(notify_when_ready(engine))
+                await asyncio.sleep(0)
+                client.assert_not_called()
+                engine.ready = True
+                await asyncio.wait_for(task, 2)
+                client.return_value.__enter__.return_value.sendto.assert_called_once_with(
+                    b"READY=1", "\0notify"
+                )
+
+    def test_service_refuses_unexpected_venue_before_connecting(self):
+        dummy = {"BINANCE_ENV": "live", "BINANCE_API_KEY": "unused",
+                 "BINANCE_API_SECRET": "unused", "TELEGRAM_BOT_TOKEN": "unused",
+                 "TELEGRAM_USER_ID": "1"}
+        with patch.dict(os.environ, dummy, clear=True):
+            for flag in ("--check-env", "--require-env"):
+                with patch("sys.argv", ["scalper", flag, "testnet"]):
+                    with self.assertRaisesRegex(SystemExit, "환경 불일치"):
+                        main()

@@ -24,6 +24,7 @@ jobs:
         shell: bash
         env:
           TARGET_BINANCE_ENV: ${{ inputs.binance_env }}
+          RELEASE_REVISION: ${{ github.sha }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
@@ -34,6 +35,7 @@ jobs:
           : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
           : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
           [[ "$TARGET_BINANCE_ENV" == testnet || "$TARGET_BINANCE_ENV" == live ]]
+          [[ "$RELEASE_REVISION" =~ ^[a-f0-9]{40}$ ]]
           [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
           ssh_dir=$(mktemp -d)
           trap 'rm -rf "$ssh_dir"' EXIT
@@ -62,15 +64,12 @@ jobs:
           git archive HEAD | ssh -T -i "$ssh_dir/key" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
-            "TARGET_BINANCE_ENV=$TARGET_BINANCE_ENV "'
+            "TARGET_BINANCE_ENV=$TARGET_BINANCE_ENV RELEASE_REVISION=$RELEASE_REVISION "'
             set -eu
-            install -d -m 700 "$HOME/scalping"
-            cd "$HOME/scalping"
-            test -s .env
-            tar -xf -
-            docker compose config --quiet
-            docker compose build
-            docker compose run --rm -T --no-deps scalper python -m scalper --check-env "$TARGET_BINANCE_ENV"
-            docker compose up -d --no-build --wait --wait-timeout 30
-            docker compose ps
+            root="$HOME/scalping"
+            test -s "$root/.env"
+            install -d -m 700 "$root/releases"
+            release=$(mktemp -d "$root/releases/$RELEASE_REVISION.XXXXXX")
+            tar -xf - -C "$release"
+            bash "$release/deploy/systemd.sh" "$root" "$release" "$TARGET_BINANCE_ENV"
           '

@@ -1,7 +1,7 @@
 # BTCUSDT 거래량 단타 봇
 
-바이낸스 USDⓈ-M BTCUSDT 무기한 선물, 크로스, 원웨이, 100배. 파이썬
-3.12와 Docker Compose로 실행한다. 바이낸스 앱에서 BTCUSDT의 계좌 설정을
+바이낸스 USDⓈ-M BTCUSDT 무기한 선물, 크로스, 원웨이, 100배. EC2에서
+파이썬 3.12 가상환경과 systemd로 실행한다. 바이낸스 앱에서 BTCUSDT의 계좌 설정을
 먼저 확인한다. 거래소 설정이 다르면 봇은 주문을 시작하지 않는다.
 
 ## 환경변수
@@ -26,12 +26,13 @@ Repository secrets에는 배포용 값만 설정한다.
 | `EC2_SSH_PRIVATE_KEY` | 계정의 authorized_keys에 대응하는 배포용 SSH 개인키 |
 | `EC2_SSH_KNOWN_HOSTS` | 검증한 EC2 known_hosts 행 또는 EC2의 단일 ED25519 호스트 공개키 |
 
-EC2에 Docker와 Compose 플러그인을 설치한 뒤 Actions에서 **Deploy to
+systemd와 비대화식 sudo 권한이 있는 EC2 계정으로 Actions의 **Deploy to
 EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BINANCE_ENV`와
-같아야 한다. 거래소 계정 설정과 Telegram 토큰을 확인한 뒤 서비스를 시작한다.
-배포는 `~/scalping/.env`와 Compose 볼륨을 유지한다.
-수동 실행은 `docker compose up -d --build`, 로그는 `docker compose logs
--f scalper`다. 동일 계정 및 종목에서 서비스 한 개만 실행한다.
+같아야 한다. Python 3.12 가상환경이 없으면 uv로 해당 프로젝트의 런타임을 준비한다.
+거래소 계정 설정과 Telegram 토큰을 확인한 뒤 `scalping.service`를 시작한다.
+환경변수는 `~/scalping/.env`, 거래 상태는 `~/scalping/data`에 둔다.
+`systemctl status scalping.service`로 상태를 보고
+`sudo journalctl -u scalping.service -f`로 로그를 본다.
 
 ## 전략
 
@@ -80,8 +81,7 @@ EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BIN
 비중은 0.5를 0.5%, ROE 40을 40%로 입력한다. 값을 바꿔도 진행 중인
 타점과 손절 후 재진입에는 해당 타점의 최초 설정이 적용된다. 수동 익절
 모드 전환은 기존 자동 익절 취소와 잔량 확인 후 완료한다. 설정과 주문
-상태는 SQLite 볼륨에 남는다. 새 볼륨에는 진행 중인 봇 포지션을 가져갈
-수 없으므로 기존 볼륨을 유지한다.
+상태는 SQLite에 남는다. 진행 중인 포지션을 이어서 관리하려면 동일한 상태 파일이 필요하다.
 
 ## 확인
 

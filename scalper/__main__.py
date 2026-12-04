@@ -3,6 +3,8 @@ import asyncio
 import fcntl
 import hashlib
 import logging
+import os
+import socket
 
 import aiohttp
 
@@ -10,6 +12,19 @@ from .binance import Binance, ExchangeError
 from .engine import Engine
 from .settings import Environment, Store
 from .telegram import Telegram
+
+
+async def notify_when_ready(engine):
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    while not (engine.ready and engine.fresh_quote() and engine.candles):
+        await asyncio.sleep(0.25)
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
+        connection.sendto(b"READY=1", address)
+    logging.info("Binance user stream and BTCUSDT market data are ready")
 
 
 async def run(env, store):
@@ -26,6 +41,7 @@ async def run(env, store):
             tasks.create_task(exchange.stream("user", engine.on_account, engine.on_connection))
             tasks.create_task(telegram.send())
             tasks.create_task(telegram.receive(engine.command))
+            tasks.create_task(notify_when_ready(engine))
 
 
 async def check_credentials(env):
@@ -50,15 +66,18 @@ async def check_credentials(env):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check-env", choices=("testnet", "live"), help="Check credentials and exit")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check-env", choices=("testnet", "live"), help="Check credentials and exit")
+    modes.add_argument("--require-env", choices=("testnet", "live"), help="Require this Binance mode")
     args = parser.parse_args()
     try:
         env = Environment.read()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    expected = args.check_env or args.require_env
+    if expected and env.mode != expected:
+        raise SystemExit(f"환경 불일치: 배포 선택={expected}, EC2 .env={env.mode}")
     if args.check_env:
-        if env.mode != args.check_env:
-            raise SystemExit(f"환경 불일치: 배포 선택={args.check_env}, EC2 .env={env.mode}")
         asyncio.run(check_credentials(env))
         return
     env.state_path.parent.mkdir(parents=True, exist_ok=True)
