@@ -337,6 +337,39 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.trade.anchor, self.minute + 60_000)
         self.assertEqual(self.engine.trade.range_high, "0")
 
+    async def test_volume_add_uses_market_minimum_when_funded(self):
+        entry, ask = D("51201.8"), D("51416.9")
+        self.exchange.balance = AsyncMock(return_value=(D(100), D(100)))
+        self.exchange.pin = self.engine.bid = self.engine.ask = entry
+        await self.engine.handle_candle(
+            Candle(self.minute, D(51000), entry, D(51000), entry, D(2010)),
+            int(time.time() * 1000),
+        )
+        self.assertEqual(self.engine.position.qty, D("-.001"))
+
+        self.engine.bid, self.engine.ask = ask - D(".1"), ask
+        candle = Candle(self.minute + 60_000, entry, ask, entry, ask, D(2007))
+        self.exchange.balance.return_value = D(100), D(".513")
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.engine.handle_candle(candle, int(time.time() * 1000))
+        self.assertIn('"reason": "insufficient_margin"', "\n".join(logs.output))
+        self.assertEqual(len(self.exchange.market_calls), 1)
+
+        self.exchange.balance.return_value = D(100), D(1)
+        await self.engine.handle_candle(candle, int(time.time() * 1000))
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".001"), False))
+        self.assertEqual(self.engine.position.qty, D("-.002"))
+        self.assertEqual(self.engine.trade.adds, 1)
+
+    async def test_volume_add_skips_when_market_minimum_would_exceed_cap(self):
+        await self.engine.handle_command("/set weights 0.6 0.7 0.65")
+        await self.candle()
+        self.engine.ask = D("100500")
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.candle(1)
+        self.assertIn('"reason": "margin_cap"', "\n".join(logs.output))
+        self.assertEqual(len(self.exchange.market_calls), 1)
+
     async def test_loss_roe_triggers_without_volume_and_uses_same_candle_limit(self):
         await self.candle()
         minute = self.minute + 60_000

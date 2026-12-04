@@ -811,10 +811,17 @@ class Engine:
     async def add(self, candle_start, reference_price, *, reason):
         seed, cfg, pos = D(self.trade.seed), self.config, self.position
         cap = seed * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
-        margin = min(pos.margin, cap - pos.margin)
+        remaining_margin = cap - pos.margin
+        margin = min(pos.margin, remaining_margin)
         if margin <= 0 or "stop" in self.orders:
             return
         estimate = self.ask if self.fresh_quote() else reference_price
+        minimum_margin = self.exchange.market_min * estimate / LEVERAGE
+        if minimum_margin > remaining_margin:
+            self.order_skipped("add", candle_start, "margin_cap",
+                               required=minimum_margin, remaining_margin=remaining_margin)
+            return
+        margin = max(margin, minimum_margin)
         qty = self.opening_qty("add", candle_start, margin, estimate)
         _, available = await self.exchange.balance()
         if margin > available:
