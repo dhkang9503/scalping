@@ -116,12 +116,19 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             "<b>🔴 숏 신호 · BTCUSDT</b>\n📊 1분봉 양봉 · <b>2,000 BTC</b> / 기준 2,000 BTC"
         ])
         await self.candle(1)
+        self.assertIn("물타기 1/4회 체결", self.alerts[-1])
+        self.assertIn("1분봉 양봉", self.alerts[-1])
         profit = self.engine.orders["profit"]
         self.assertEqual(profit.qty, D(".006"))
         self.assertEqual(profit.price, D("99900"))
         self.exchange.fill(profit, D(".006"), D("-.006"), D(99900))
         await self.engine.reconcile()
         self.assertEqual(self.engine.trade.adds, 0)
+        self.assertIn("순환매 부분익절", self.alerts[-1])
+        self.assertIn("실현손익(수수료 전) <b>+0.60 USDT</b>", self.alerts[-1])
+        alert_count = len(self.alerts)
+        await self.engine.reconcile()
+        self.assertEqual(len(self.alerts), alert_count)
         await self.candle(2)
         self.assertEqual(self.engine.trade.adds, 1)
 
@@ -169,9 +176,14 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovery_trims_to_one_percent_and_resumes_rotation(self):
         await self.max_position()
+        alert_count = len(self.alerts)
         self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
-        await self.engine.reconcile()
-        await self.engine.reconcile()
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.engine.reconcile()
+            await self.engine.reconcile()
+        self.assertEqual(len(self.alerts), alert_count + 1)
+        self.assertIn("손절 체결", self.alerts[-1])
+        self.assertIn('"action": "reentry"', "\n".join(logs.output))
         self.assertEqual(self.engine.trade.retries, 1)
         self.assertEqual(self.engine.trade.phase, "recovery")
         recovery = self.engine.orders["profit"]
@@ -179,6 +191,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovery.qty, D(".07"))
         self.exchange.fill(recovery, D(".07"), D("-.01"), recovery.price, "100")
         await self.engine.reconcile()
+        self.assertIn("멘징 부분청산", self.alerts[-1])
+        self.assertIn("회수 계산액 +95.50 USDT", self.alerts[-1])
         self.assertEqual(self.engine.trade.phase, "runner")
         self.assertEqual(self.engine.trade.adds, 1)
         self.assertEqual(self.exchange.pos.size, D(".01"))
@@ -199,6 +213,53 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.engine.trade.retries, retry + 1)
         self.assertIsNone(self.engine.trade)
         self.assertEqual(len(self.exchange.market_calls), 8)
+
+    async def test_stop_waiting_for_fill_is_logged_once(self):
+        await self.max_position()
+        count = len(self.alerts)
+        order = self.engine.orders["stop"]
+        child = "triggered-stop"
+        self.exchange.orders[order.id] = {"algoStatus": "TRIGGERED", "actualOrderId": child}
+        self.exchange.orders[child] = {"status": "NEW", "executedQty": "0", "orderId": child}
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.engine.reconcile()
+            await self.engine.reconcile()
+        self.assertEqual(sum('"event": "stop_unfilled"' in line for line in logs.output), 1)
+        self.assertEqual(len(self.alerts), count)
+
+    async def test_legacy_working_order_still_alerts_after_restart(self):
+        await self.candle()
+        await self.candle(1)
+        state = self.store.load("engine")
+        for field in ("before", "reason", "observed"):
+            del state["orders"]["profit"][field]
+        self.store.save("engine", state)
+        restarted = Engine(self.exchange, self.store, self.alerts.append)
+        restarted.user_online = restarted.validated = True
+        order = restarted.orders["profit"]
+        self.exchange.fill(order, D(".006"), D("-.006"), D(99900))
+        await restarted.reconcile()
+        self.assertIn("순환매 부분익절", self.alerts[-1])
+        self.assertIn("+10% ROE", self.alerts[-1])
+
+    async def test_first_position_exit_includes_five_bar_trigger(self):
+        await self.candle()
+        self.engine.ask = D("99800")
+        self.exchange.pin = D("99800")
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.engine.check_exit()
+        self.assertIn("전량 익절", self.alerts[-1])
+        self.assertIn("5봉 괴리율 0.4% 조건 · +10% ROE", self.alerts[-1])
+        self.assertIn('"observed_roe": "20.000"', "\n".join(logs.output))
+
+    async def test_eligible_signal_with_no_margin_logs_skip_only(self):
+        self.exchange.balance = AsyncMock(return_value=(D(1000), D(0)))
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.candle()
+            await self.candle()
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(len(self.exchange.market_calls), 0)
+        self.assertEqual(sum('"reason": "insufficient_margin"' in line for line in logs.output), 1)
 
     async def test_market_already_past_stop_places_equivalent_resting_limit(self):
         submit = self.exchange.submit_working

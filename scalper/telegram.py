@@ -52,6 +52,61 @@ def volume_alert(candle, threshold):
     )
 
 
+def fill_alert(event):
+    action = event["action"]
+    reason = event["reason"]
+    remaining = abs(event["remaining_qty"])
+    direction = "롱" if event["direction"] == 1 else "숏"
+    target = reason.get("target_roe", D(0))
+    roe = f"{D(target):+f}".replace("-", "−")
+    if action == "add":
+        title = f"➕ 물타기 {event['adds']}/4회 체결"
+        detail = "📊 반대 방향 1분봉 거래량 조건 충족"
+        if "volume" in reason:
+            candle = "양봉" if reason["candle_direction"] > 0 else "음봉"
+            detail = (f"📊 1분봉 {candle} · {D(reason['volume']):,.0f} BTC / "
+                      f"기준 {D(reason['volume_threshold']):,.0f} BTC")
+    elif action == "rotation_exit":
+        title = "🔄 순환매 부분익절"
+        detail = f"🎯 추가 진입분 익절 기준 {roe}% ROE"
+    elif action == "recovery_exit":
+        title = "💰 멘징 부분청산"
+        detail = f"🎯 회수 목표 {event['loss_before']:.2f} USDT"
+        if event["recovery_pnl"] is not None:
+            detail += f" · 회수 계산액 {event['recovery_pnl']:+.2f} USDT"
+    elif action == "stop_exit":
+        title = "🛑 손절 부분 체결" if remaining else "🛑 손절 체결"
+        position_stage = {"recovery_stop": "재진입 ", "protective_stop": "최대 비중 "}
+        detail = f"🎯 {position_stage.get(reason.get('rule'), '')}보호 손절 · {roe}% ROE"
+    else:
+        title = "✅ 익절 부분 체결" if remaining else "✅ 전량 익절"
+        rule = reason.get("rule")
+        if rule == "runner_tp":
+            detail = f"🎯 멘징 잔량 익절 기준 · 멘징 체결 대비 {roe}%p"
+        elif rule == "five_bar_tp":
+            detail = f"🎯 5봉 괴리율 {D(reason['gap_pct']):f}% 조건 · {roe}% ROE"
+        elif rule == "first_tp":
+            detail = f"🎯 첫 비중 익절 기준 {roe}% ROE"
+        else:
+            detail = "🎯 첫 비중 익절 조건 충족"
+
+    price = event["price"]
+    filled = f"{event['filled_qty'].normalize():f} BTC"
+    fill = f"체결 {filled} @ {price:,.2f}" if price else f"체결 {filled}"
+    gross = event["gross_pnl"]
+    lines = [f"<b>{title} · {SYMBOL} {direction}</b>", detail, fill]
+    if gross is not None:
+        lines.append(f"실현손익(수수료 전) <b>{gross:+.2f} USDT</b>")
+    if event["remaining_pct"] is not None:
+        if action == "add" and event["before_pct"] is not None:
+            lines.append(f"비중 {event['before_pct']:.2f}% → <b>{event['remaining_pct']:.2f}%</b>")
+        elif remaining:
+            lines.append(f"잔여 {remaining.normalize():f} BTC · 비중 <b>{event['remaining_pct']:.2f}%</b>")
+    elif remaining:
+        lines.append(f"잔여 {remaining.normalize():f} BTC")
+    return TelegramHTML("\n".join(lines))
+
+
 def settings_message(active, saved, *, mode, ready):
     def display(key, unit="", *, signed=False):
         def format_value(value):
