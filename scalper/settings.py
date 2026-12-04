@@ -12,7 +12,7 @@ D = Decimal
 @dataclass(frozen=True)
 class Settings:
     volume: Decimal = D("2000")
-    entry_pct: Decimal = D("0.5")
+    entry_pct: Decimal = D("0.6")
     max_margin_pct: Decimal = D("8")
     recovery_keep_pct: Decimal = D("1")
     first_roe: Decimal = D("40")
