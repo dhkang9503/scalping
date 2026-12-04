@@ -76,7 +76,7 @@ jobs:
             -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" '
             set -eu
             systemctl show scalping.service -p ActiveState,SubState,MainPID,WorkingDirectory --no-pager
-            sudo -n journalctl -u scalping.service --since "45 minutes ago" --utc --no-pager -o short-iso -n 500
+            sudo -n journalctl -u scalping.service --since "2026-12-04 13:50:00 UTC" --utc --no-pager -o short-iso -g "rotation_tp|rotation_exit|stop_exit|protective_stop|recovery_stop|reentry|recovery_exit|stop_unfilled|conditional_trigger_rejected|order_rejected|profit_cancel_pending|sync_paused|order_partially_filled|Bitget market/account streams are ready"
             python3 - "$HOME/scalping/data/state-bitget-live.sqlite3"
           ' <<'PY' | gzip -c | openssl cms -encrypt -stream -binary -aes256 -outform DER "$cert" | base64 -w 76 | sed 's/^/SCALPER_DIAG /'
           import json
