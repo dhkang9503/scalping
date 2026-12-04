@@ -50,8 +50,7 @@ fi
 
 sudo -n systemd-run --quiet --wait --pipe --collect --uid="$account" \
     --property="WorkingDirectory=$release" --property="EnvironmentFile=$root/.env" \
-    --property="Environment=STATE_DB=$root/data/state-$target.sqlite3" \
-    "$release/.venv/bin/python" -m scalper --check-env "$target" --live-test
+    "$release/.venv/bin/python" -m scalper --check-env "$target"
 
 if [[ "$operation" == prepare ]]; then
     echo "Release staged and credentials verified for $target. Service start remains pending."

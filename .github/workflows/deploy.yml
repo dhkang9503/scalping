@@ -1,4 +1,4 @@
-name: Start live scalper once
+name: Update live Telegram messages
 on:
   push:
     branches: [ops/live-start-136480b]
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.event.before == '511f9164cf6120e7d4a2c8473ac7d349afb11295' && github.run_attempt == '1'
+    if: github.event.before == '35a617def0d73d63b8327d4653393f25691d3a80' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
