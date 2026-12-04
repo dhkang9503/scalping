@@ -65,6 +65,7 @@ class Environment:
     mode: str
     key: str
     secret: str
+    passphrase: str
     token: str
     user_id: int
     chat_id: int
@@ -72,10 +73,10 @@ class Environment:
 
     @classmethod
     def read(cls):
-        mode = os.getenv("BINANCE_ENV", "testnet")
+        mode = os.getenv("BITGET_ENV", "testnet")
         if mode not in {"testnet", "live"}:
-            raise ValueError("BINANCE_ENV는 testnet 또는 live")
-        required = ("BINANCE_API_KEY", "BINANCE_API_SECRET", "TELEGRAM_BOT_TOKEN",
+            raise ValueError("BITGET_ENV는 testnet 또는 live")
+        required = ("BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE", "TELEGRAM_BOT_TOKEN",
                     "TELEGRAM_USER_ID")
         missing = [name for name in required if not os.getenv(name)]
         if missing:
@@ -84,9 +85,9 @@ class Environment:
         chat_id = int(os.getenv("TELEGRAM_CHAT_ID") or user_id)
         if user_id <= 0 or chat_id <= 0:
             raise ValueError("텔레그램 개인 채팅과 숫자 ID를 사용해")
-        return cls(mode, os.environ[required[0]], os.environ[required[1]],
-                   os.environ[required[2]], user_id, chat_id,
-                   Path(os.getenv("STATE_DB", "data/state.sqlite3")))
+        return cls(mode, os.environ["BITGET_API_KEY"], os.environ["BITGET_API_SECRET"],
+                   os.environ["BITGET_API_PASSPHRASE"], os.environ["TELEGRAM_BOT_TOKEN"],
+                   user_id, chat_id, Path(os.getenv("STATE_DB", f"data/state-bitget-{mode}.sqlite3")))
 
 
 class Store:

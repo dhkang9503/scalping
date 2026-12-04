@@ -129,7 +129,8 @@ def settings_message(active, saved, *, mode, ready):
     mode_label = "자동매매" if mode == "auto" else "자동 진입 · 수동 청산"
     return TelegramHTML(
         f"⚙️ <b>{SYMBOL} 봇 설정</b>\n"
-        f"{status} · {mode_label}\n\n"
+        f"{status} · {mode_label}\n"
+        "타점 Binance · 주문 Bitget\n\n"
         "📊 <b>진입과 비중</b>\n"
         f"거래량 기준 {display('volume', ' BTC')} · 1분봉\n"
         f"손실 물타기 {display('add_loss_roe', '%', signed=True)} ROE 이하\n"

@@ -60,7 +60,7 @@ fi
 cat > "$unit_candidate" <<UNIT
 $marker
 [Unit]
-Description=Binance BTCUSDT scalping service
+Description=BTCUSDT scalping service (Binance signals, Bitget execution)
 Wants=network-online.target
 After=network-online.target
 
@@ -71,7 +71,7 @@ User=$account
 WorkingDirectory=$release
 EnvironmentFile=$root/.env
 Environment=PYTHONUNBUFFERED=1
-Environment=STATE_DB=$root/data/state-$target.sqlite3
+Environment=STATE_DB=$root/data/state-bitget-$target.sqlite3
 ExecStart=$release/.venv/bin/python -m scalper --require-env $target
 Restart=on-failure
 RestartSec=5s

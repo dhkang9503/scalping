@@ -4,10 +4,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from scalper.__main__ import main, notify_when_ready
-from scalper.binance import ExchangeError
+from scalper.__main__ import import_binance_settings, main, notify_when_ready
+from scalper.exchange import ExchangeError
 from scalper.engine import Engine
 from scalper.settings import Store
 from scalper.strategy import Candle, D, LEVERAGE, Position, down, up, recovery_price
@@ -34,6 +35,9 @@ class Exchange:
 
     async def candles(self, start):
         return []
+
+    def minimum_opening_quantity(self, estimate):
+        return self.market_min
 
     def opening_quantity(self, margin, estimate):
         return down(margin * LEVERAGE / estimate, self.market_step)
@@ -64,6 +68,9 @@ class Exchange:
         data["algoStatus" if order.algo else "status"] = "CANCELED"
         return data
 
+    async def cancel_child(self, order_id):
+        self.orders[order_id]["status"] = "CANCELED"
+
     async def child(self, order_id):
         return self.orders[order_id]
 
@@ -92,15 +99,18 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.alerts = []
         self.engine = Engine(self.exchange, self.store, self.alerts.append)
         self.engine.user_online = self.engine.validated = self.engine.ready = True
-        self.engine.candle_online = True
+        self.engine.signal_online = self.engine.range_online = True
         self.engine.bid = self.engine.ask = D(100000)
         self.engine.book_at = time.monotonic()
         self.minute = 60_000
 
+    async def feed_candle(self, candle):
+        self.engine.handle_range_candle(candle)
+        await self.engine.handle_candle(candle, int(time.time() * 1000))
+
     async def candle(self, offset=0, *, high="100100", volume=2000):
         t = self.minute + offset * 60_000
-        await self.engine.handle_candle(Candle(t, D(99900), D(high), D(99800),
-                                               D(100000), D(volume)), int(time.time() * 1000))
+        await self.feed_candle(Candle(t, D(99900), D(high), D(99800), D(100000), D(volume)))
         await self.engine.reconcile()
 
     async def max_position(self):
@@ -315,9 +325,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.exchange.pos, Position())
 
     async def test_long_uses_running_low_to_close_at_ten_roe(self):
-        await self.engine.handle_candle(
-            Candle(self.minute, D("100200"), D("100300"), D("99400"), D(100000), D(2000)),
-            int(time.time() * 1000),
+        await self.feed_candle(
+            Candle(self.minute, D("100200"), D("100300"), D("99400"), D(100000), D(2000))
         )
         self.engine.bid = self.exchange.pin = D(100100)
         await self.engine.reconcile()
@@ -370,28 +379,48 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"reason": "margin_cap"', "\n".join(logs.output))
         self.assertEqual(len(self.exchange.market_calls), 1)
 
+    async def test_binance_signal_uses_only_the_bitget_quote_and_range(self):
+        candle = Candle(self.minute, D(49000), D(55000), D(48800), D(50000), D(2000))
+        self.engine.book_at = float("-inf")
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.engine.handle_candle(candle, int(time.time() * 1000))
+        self.assertIn('"reason": "stale_execution_quote"', "\n".join(logs.output))
+        self.assertEqual(self.exchange.market_calls, [])
+
+        self.engine.book_at = time.monotonic()
+        await self.engine.handle_candle(candle, int(time.time() * 1000))
+        self.assertEqual(self.exchange.market_calls, [("SELL", D(".006"), False)])
+        self.assertEqual(self.engine.trade.range_high, "0")
+        self.engine.handle_range_candle(Candle(self.minute, D(100000), D(100600), D(99800),
+                                               D(100200), D(1)))
+        self.assertEqual(self.engine.trade.range_high, "100600")
+        self.assertTrue(self.engine.range_gap())
+
     async def test_loss_roe_triggers_without_volume_and_uses_same_candle_limit(self):
         await self.candle()
+        await self.engine.on_signal_connection(False)
         minute = self.minute + 60_000
-        book = {"e": "bookTicker", "E": minute, "b": "100898", "a": "100899"}
-        await self.engine.on_book(book)
+        with patch("scalper.engine.time.time", return_value=minute / 1000):
+            await self.engine.on_book(D(100898), D(100899), minute)
         await self.engine.check_position()
         self.assertEqual(len(self.exchange.market_calls), 1)
 
-        await self.engine.on_book({**book, "a": "100900"})
+        with patch("scalper.engine.time.time", return_value=minute / 1000):
+            await self.engine.on_book(D(100898), D(100900), minute)
         await self.engine.check_position()
         self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".005"), False))
         self.assertIn("손실 ROE −90.0% · 물타기 기준 −90%", self.alerts[-1])
         self.assertEqual(self.engine.consumed, minute)
         await self.engine.check_position()
+        await self.engine.on_signal_connection(True)
         await self.candle(1)
         self.assertEqual(len(self.exchange.market_calls), 2)
 
     async def test_loss_roe_uses_existing_mode_and_max_add_limit(self):
         await self.candle()
-        book = {"e": "bookTicker", "E": self.minute + 60_000,
-                "b": "100899", "a": "100900"}
-        await self.engine.on_book(book)
+        event_at = self.minute + 60_000
+        with patch("scalper.engine.time.time", return_value=event_at / 1000):
+            await self.engine.on_book(D(100899), D(100900), event_at)
         self.engine.mode = "entry_only"
         await self.engine.check_position()
         self.engine.mode = "auto"
@@ -406,8 +435,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             raise ValueError("minimum quantity")
 
         self.exchange.opening_quantity = reject_minimum_quantity
-        await self.engine.on_book({"e": "bookTicker", "E": self.minute + 60_000,
-                                   "b": "100899", "a": "100900"})
+        event_at = self.minute + 60_000
+        with patch("scalper.engine.time.time", return_value=event_at / 1000):
+            await self.engine.on_book(D(100899), D(100900), event_at)
         with self.assertRaisesRegex(ValueError, "minimum quantity"):
             await self.engine.check_position()
         await self.engine.check_position()
@@ -427,7 +457,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
         async def crossed(order):
             if order.kind == "stop_limit":
-                raise ExchangeError(400, -2021, "Order would immediately trigger")
+                raise ExchangeError(400, "stop_crossed", "Already triggered", trigger_crossed=True)
             return await submit(order)
 
         self.exchange.submit_working = crossed
@@ -468,8 +498,27 @@ class RecoveryPriceTests(unittest.TestCase):
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    def test_imports_binance_settings_and_mode_into_a_separate_bitget_database(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = Store(root / "state-live.sqlite3")
+            original = {"settings": {"first_roe": "45"}, "mode": "entry_only",
+                        "trade": {"direction": 1}, "pending": {"id": "binance-order"}}
+            source.save("engine", original)
+            target = Store(root / "state-bitget-live.sqlite3")
+            self.addCleanup(source.db.close)
+            self.addCleanup(target.db.close)
+            env = SimpleNamespace(state_path=root / "state-bitget-live.sqlite3", mode="live")
+            import_binance_settings(env, target)
+            self.assertEqual(target.load("engine"), {"settings": {"first_roe": "45"}, "mode": "entry_only"})
+            self.assertEqual(source.load("engine"), original)
+
+            target.save("engine", {"settings": {"first_roe": "50"}})
+            import_binance_settings(env, target)
+            self.assertEqual(target.load("engine"), {"settings": {"first_roe": "50"}})
+
     async def test_systemd_notification_waits_for_feeds(self):
-        engine = type("EngineState", (), {"ready": False, "candles": {1: True},
+        engine = type("EngineState", (), {"ready": False, "signal_received": True,
                                           "fresh_quote": lambda self: True})()
         with patch.dict(os.environ, {"NOTIFY_SOCKET": "@notify"}):
             with patch("scalper.__main__.socket.socket") as client:
@@ -483,8 +532,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     def test_service_refuses_unexpected_venue_before_connecting(self):
-        dummy = {"BINANCE_ENV": "live", "BINANCE_API_KEY": "unused",
-                 "BINANCE_API_SECRET": "unused", "TELEGRAM_BOT_TOKEN": "unused",
+        dummy = {"BITGET_ENV": "live", "BITGET_API_KEY": "unused",
+                 "BITGET_API_SECRET": "unused", "BITGET_API_PASSPHRASE": "unused",
+                 "TELEGRAM_BOT_TOKEN": "unused",
                  "TELEGRAM_USER_ID": "1"}
         with patch.dict(os.environ, dummy, clear=True):
             for flag in ("--check-env", "--require-env"):

@@ -1,7 +1,8 @@
 # BTCUSDT 거래량 단타 봇
 
-바이낸스 USDⓈ-M BTCUSDT 무기한 선물, 크로스, 원웨이, 100배. EC2에서
-파이썬 3.12 가상환경과 systemd로 실행한다. 바이낸스는 원웨이와 크로스를
+바이낸스 USDⓈ-M BTCUSDT 무기한 선물의 공개 1분봉에서 거래량 신호를 받고,
+비트겟 클래식 계정의 BTCUSDT USDT 무기한 선물에서 주문한다. EC2에서
+파이썬 3.12 가상환경과 systemd로 실행한다. 비트겟은 원웨이·크로스를
 사용한다. 서비스는 시작 시 BTCUSDT 레버리지를 100배로 맞춘다. 레버리지를
 변경해야 할 때 기존 BTCUSDT 포지션이나 미체결 주문이 있으면 시작을 보류한다.
 
@@ -11,8 +12,9 @@
 
 | .env 변수 | 값 |
 |---|---|
-| `BINANCE_ENV` | 기본 `testnet`. 운영은 `live` |
-| `BINANCE_API_KEY`, `BINANCE_API_SECRET` | 해당 환경에서 생성한 선물 거래 API 키와 시크릿 |
+| `BITGET_ENV` | 기본 `testnet`(비트겟 데모). 실거래는 `live` |
+| `BITGET_API_KEY`, `BITGET_API_SECRET` | 해당 환경에서 생성한 비트겟 클래식 선물 조회·거래 API 키와 시크릿 |
+| `BITGET_API_PASSPHRASE` | 비트겟 API 키를 만들 때 설정한 패스프레이즈 |
 | `TELEGRAM_BOT_TOKEN` | BotFather가 발급한 토큰 |
 | `TELEGRAM_USER_ID` | 봇 명령을 보낼 계정의 숫자 ID |
 | `TELEGRAM_CHAT_ID` | 알림을 받을 개인 채팅 ID. 비우면 계정 ID 사용 |
@@ -28,25 +30,30 @@ Repository secrets에는 배포용 값만 설정한다.
 | `EC2_SSH_KNOWN_HOSTS` | 검증한 EC2 known_hosts 행 또는 EC2의 단일 ED25519 호스트 공개키 |
 
 systemd와 비대화식 sudo 권한이 있는 EC2 계정으로 Actions의 **Deploy to
-EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BINANCE_ENV`와
+EC2**를 수동 실행한다. `bitget_env` 입력값은 `testnet`이 기본이며 EC2의 `BITGET_ENV`와
 같아야 한다. Python 3.12 가상환경이 없으면 uv로 해당 프로젝트의 런타임을 준비한다.
 거래소 계정 설정과 Telegram 토큰을 확인한 뒤 `scalping.service`를 시작한다.
 `operation=prepare`로 실행하면 릴리스 준비, 인증 확인, 레버리지 변경 가능
 여부 조회까지만 수행한다.
-환경변수는 `~/scalping/.env`, 거래 상태는 `~/scalping/data`에 둔다.
+환경변수는 `~/scalping/.env`, 비트겟 거래 상태는 `~/scalping/data/state-bitget-<환경>.sqlite3`에 둔다.
+비트겟을 처음 실행할 때 같은 환경의 기존 바이낸스 DB에서 텔레그램 설정값과
+매매 모드를 가져온다. 기존 바이낸스 포지션과 미체결 주문을 확인한 뒤 전환한다.
 `systemctl status scalping.service`로 상태를 보고
 `sudo journalctl -u scalping.service -f`로 로그를 본다.
 
 ## 전략
 
-진행 중인 1분봉의 BTC 거래량이 2,000에 도달하면 양봉에 숏, 음봉에 롱으로
-시장가 진입한다. 최초 증거금은 USDT 지갑 잔액의 0.6%다. 불리한 방향의
+진행 중인 바이낸스 1분봉의 BTC 거래량이 2,000에 도달하면 양봉에 숏, 음봉에 롱으로
+비트겟에서 시장가 진입한다. 비트겟 호가와 분봉은 공개 웹소켓, 주문·포지션
+갱신은 비공개 웹소켓에서 받는다. REST는 신규 주문·취소, 계좌 상태 조회와
+누락된 분봉 복구에 사용한다. 최초 증거금은 비트겟 USDT 잔액의 0.6%다. 불리한 방향의
 거래량 신호에 증거금을 최대 네 번 두 배로 올리고 최대 8%로 제한한다.
 보유 중 ROE가 -90% 이하일 때도 같은 조건으로 시장가 물타기를 시도한다.
-거래소 수량 간격으로 내림하므로 실제 비중은 목표에 근접한다.
+비트겟 수량 간격에 맞춰 내림하고, 물타기에 한해 최대 비중과 가용 증거금이
+허용할 때 거래소 최소 주문 수량까지 올린다.
 진입과 물타기에 봉당 한 번만 주문하며, 두 물타기 신호에도 같은 제한을 적용한다.
 
-첫 진입 봉부터 현재 봉까지 고점(숏)이나 저점(롱)을 추적한다.
+비트겟 첫 진입 봉부터 현재 봉까지 비트겟 고점(숏)이나 저점(롱)을 추적한다.
 물타기 체결 시 마지막 물타기 봉부터 다시 추적한다. 해당 극값 대비 평단이
 0.4% 이상 불리하면 비중에 관계없이 +10% ROE 도달 시 전량 시장가로 정리한다.
 기존 부분익절 지정가가 있으면 취소와 체결 수량부터 확인한다.
@@ -99,4 +106,4 @@ EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BIN
 `python -m unittest discover -s tests -v`
 
 Testnet과 live는 별도 상태 파일을 사용한다. 실거래 키를 연결하기 전에
-같은 모드 전환, 부분 체결, 손절 후 재진입을 Binance Testnet에서 확인한다.
+같은 모드 전환, 부분 체결, 손절 후 재진입을 Bitget 클래식 데모에서 확인한다.

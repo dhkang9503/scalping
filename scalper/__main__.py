@@ -1,15 +1,20 @@
 import argparse
 import asyncio
+from contextlib import closing
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import socket
+import sqlite3
 
 import aiohttp
 
-from .binance import Binance, ExchangeError
+from .binance import stream_signals
+from .bitget import Bitget
 from .engine import Engine
+from .exchange import ExchangeError
 from .settings import Environment, Store
 from .strategy import LEVERAGE
 from .telegram import Telegram
@@ -19,27 +24,28 @@ async def notify_when_ready(engine):
     address = os.environ.get("NOTIFY_SOCKET")
     if not address:
         return
-    while not (engine.ready and engine.fresh_quote() and engine.candles):
+    while not (engine.ready and engine.fresh_quote() and engine.signal_received):
         await asyncio.sleep(0.25)
     if address.startswith("@"):
         address = "\0" + address[1:]
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
         connection.sendto(b"READY=1", address)
-    logging.info("Binance user stream and BTCUSDT market data are ready")
+    logging.info("Binance signal and Bitget market/account streams are ready")
 
 
 async def run(env, store):
     timeout = aiohttp.ClientTimeout(total=8, connect=4)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        exchange = Binance(session, env)
+        exchange = Bitget(session, env)
         telegram = Telegram(session, env)
         engine = Engine(exchange, store, telegram.notify)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(engine.run())
             tasks.create_task(engine.timer())
-            tasks.create_task(exchange.stream("kline", engine.on_candle, engine.on_candle_connection))
-            tasks.create_task(exchange.stream("book", engine.on_book))
-            tasks.create_task(exchange.stream("user", engine.on_account, engine.on_connection))
+            tasks.create_task(stream_signals(session, engine.on_candle, engine.on_signal_connection))
+            tasks.create_task(exchange.stream_market(engine.on_book, engine.on_range_candle,
+                                                     engine.on_range_connection))
+            tasks.create_task(exchange.stream_account(engine.on_account, engine.on_connection))
             tasks.create_task(telegram.send())
             tasks.create_task(telegram.receive(engine.command))
             tasks.create_task(notify_when_ready(engine))
@@ -48,14 +54,14 @@ async def run(env, store):
 async def check_credentials(env):
     timeout = aiohttp.ClientTimeout(total=10, connect=4)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        exchange = Binance(session, env)
+        exchange = Bitget(session, env)
         telegram = Telegram(session, env)
         try:
             leverage = await exchange.initialize()
         except (ExchangeError, ValueError) as exc:
             raise SystemExit(str(exc)) from None
         except (aiohttp.ClientError, TimeoutError) as exc:
-            raise SystemExit(f"Binance 연결 실패: {type(exc).__name__}") from None
+            raise SystemExit(f"Bitget 연결 실패: {type(exc).__name__}") from None
 
         try:
             await telegram.api("getMe")
@@ -64,7 +70,18 @@ async def check_credentials(env):
         leverage_status = f"{leverage}x" if leverage == LEVERAGE else (
             f"currently {leverage}x, set to {LEVERAGE}x on service start"
         )
-        print(f"Binance {env.mode}: BTCUSDT cross / one-way / {leverage_status}; Telegram getMe: OK")
+        print(f"Bitget {env.mode}: BTCUSDT cross / one-way / {leverage_status}; Telegram getMe: OK")
+
+
+def import_binance_settings(env, store):
+    source = env.state_path.with_name(f"state-{env.mode}.sqlite3")
+    if store.load("engine") is not None or not source.is_file():
+        return
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT value FROM state WHERE key='engine'").fetchone()
+    if row:
+        prior = json.loads(row[0])
+        store.save("engine", {key: prior[key] for key in ("settings", "mode") if key in prior})
 
 
 def main():
@@ -72,7 +89,7 @@ def main():
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-env", choices=("testnet", "live"), help="Check credentials and exit")
-    modes.add_argument("--require-env", choices=("testnet", "live"), help="Require this Binance mode")
+    modes.add_argument("--require-env", choices=("testnet", "live"), help="Require this Bitget mode")
     args = parser.parse_args()
     try:
         env = Environment.read()
@@ -88,11 +105,12 @@ def main():
     with env.state_path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         store = Store(env.state_path)
-        owner = [env.mode, hashlib.sha256(env.key.encode()).hexdigest()]
-        if store.load("environment", owner) != owner:
-            raise SystemExit("이 상태 파일은 다른 환경 또는 API 키에 연결돼 있어")
-        store.save("environment", owner)
         try:
+            owner = ["bitget", env.mode, hashlib.sha256(env.key.encode()).hexdigest()]
+            if store.load("environment", owner) != owner:
+                raise SystemExit("이 상태 파일은 다른 환경 또는 API 키에 연결돼 있어")
+            store.save("environment", owner)
+            import_binance_settings(env, store)
             asyncio.run(run(env, store))
         except KeyboardInterrupt:
             pass

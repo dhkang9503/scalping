@@ -7,9 +7,9 @@ from uuid import uuid4
 
 import aiohttp
 
-from .binance import ExchangeError
+from .exchange import ExchangeError
 from .settings import Settings
-from .strategy import (Candle, D, LEVERAGE, SYMBOL, Position, down, price_at_roe, roe_at,
+from .strategy import (D, LEVERAGE, SYMBOL, Position, down, price_at_roe, roe_at,
                        recovery_price, unfavorable_gap_pct)
 from .telegram import HELP_MESSAGE, fill_alert, settings_message, volume_alert
 
@@ -90,9 +90,10 @@ class Engine:
         self.position = Position()
         self.candles = {}
         self.range_dirty = True
-        self.candle_online = False
+        self.signal_online = self.signal_received = self.range_online = False
         self.bid = self.ask = D(0)
         self.book_at = 0.0
+        self.quote_timestamp = 0
         self.book_minute = -1
         self.loss_add_attempt = -1
         self.alerted = -1
@@ -140,35 +141,42 @@ class Engine:
         if connected:
             self.signal("sync")
 
-    async def on_account(self, event):
-        if event.get("e") == "CONDITIONAL_ORDER_TRIGGER_REJECT":
-            rejection = event.get("or", {})
-            if rejection.get("s") == SYMBOL:
-                audit("conditional_trigger_rejected", order_id=rejection.get("i"),
-                      reason=rejection.get("r"))
-        if event.get("e") in {"ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE",
-                             "CONDITIONAL_ORDER_TRIGGER_REJECT"}:
-            self.signal("sync")
+    async def on_account(self):
+        self.signal("sync")
 
-    async def on_book(self, event):
-        if event.get("e") == "bookTicker":
-            self.bid, self.ask = D(event["b"]), D(event["a"])
-            self.book_at = time.monotonic()
-            event_at = event.get("E") or (int(time.time() * 1000) + self.exchange.clock_offset)
-            self.book_minute = event_at // 60_000 * 60_000
-            if self.trade and self.position.size:
-                self.signal("check_position")
-            elif self.trade and self.trade.phase == "reenter":
-                self.signal("reenter")
+    async def on_book(self, bid, ask, event_at):
+        now = int(time.time() * 1000) + self.exchange.clock_offset
+        if bid <= 0 or ask < bid or event_at < self.quote_timestamp or now - event_at > 3000:
+            return
+        self.bid, self.ask = bid, ask
+        self.book_at = time.monotonic()
+        self.quote_timestamp = event_at
+        self.book_minute = event_at // 60_000 * 60_000
+        if self.trade and self.position.size:
+            self.signal("check_position")
+        elif self.trade and self.trade.phase == "reenter":
+            self.signal("reenter")
 
-    async def on_candle(self, event):
-        if event.get("e") == "kline":
-            self.queue.put_nowait(("candle", (Candle.from_event(event), event["E"])))
+    async def on_candle(self, candle, event_at):
+        self.signal_received = True
+        self.queue.put_nowait(("candle", (candle, event_at)))
 
-    async def on_candle_connection(self, connected):
-        self.candle_online = connected
+    async def on_signal_connection(self, connected):
+        self.signal_online = connected
+        if not connected:
+            self.signal_received = False
+
+    async def on_range_candle(self, candle):
+        self.queue.put_nowait(("range", candle))
+
+    async def on_range_connection(self, connected):
+        self.range_online = connected
         self.range_dirty = True
-        if connected and self.trade:
+        if not connected:
+            self.bid = self.ask = D(0)
+            self.book_at = 0.0
+            self.quote_timestamp = 0
+        if self.trade:
             self.signal("sync")
 
     async def command(self, message):
@@ -190,6 +198,8 @@ class Engine:
                     await self.reconcile()
                 elif action == "candle":
                     await self.handle_candle(*data)
+                elif action == "range":
+                    self.handle_range_candle(data)
                 elif action == "check_position":
                     await self.check_position()
                 elif action == "reenter":
@@ -316,9 +326,7 @@ class Engine:
         if child_id and str(child_id) != "0":
             child = await self.exchange.child(child_id)
             if cancel and child["status"] not in FINAL:
-                close = WorkingOrder(child["clientOrderId"], "profit_limit", order.side,
-                                     order.qty, order.price, order.role, True)
-                await self.exchange.cancel(close)
+                await self.exchange.cancel_child(child_id)
                 child = await self.exchange.child(child_id)
             self.observe_fill(order, child)
             return child["status"] in FINAL, child
@@ -342,6 +350,9 @@ class Engine:
     async def finish_order(self, order, report):
         if order.filled:
             self.position = await self.exchange.position()
+            if (order.role == "stop" and order.before and self.position.size
+                    and order.filled >= max(order.qty, abs(order.before))):
+                raise ValueError("전량 손절 체결의 포지션 반영을 기다리는 중")
         trade = self.trade
         pnl = None
         loss_before = D(trade.loss) if trade else D(0)
@@ -419,8 +430,10 @@ class Engine:
             return
         if not self.validated:
             await self.exchange.initialize(configure_leverage=True)
-            if not (self.trade or self.pending or self.orders) and await self.exchange.open_bot_orders():
-                raise ValueError("상태 파일에 없는 기존 봇 주문을 거래소에서 확인해")
+            if not (self.trade or self.pending or self.orders):
+                position, orders = await asyncio.gather(self.exchange.position(), self.exchange.open_bot_orders())
+                if position.size or orders:
+                    raise ValueError("상태 파일에 없는 Bitget BTCUSDT 포지션 또는 기존 봇 주문을 확인해")
             self.validated = True
         self.position = await self.exchange.position()
         if self.pending and not await self.resolve_market():
@@ -486,7 +499,7 @@ class Engine:
             trade.range_through = candle.start
 
     async def load_window(self):
-        if not self.range_dirty and self.candle_online:
+        if not self.range_dirty and self.range_online:
             return
         trade = self.trade
         start = trade.anchor if trade.range_through is None else trade.range_through
@@ -636,7 +649,7 @@ class Engine:
             if rejected:
                 del self.orders[role]
                 self.save()
-                if e.code == -2021:
+                if e.trigger_crossed:
                     if kind == "stop_limit":
                         await self.working(role, "stop_triggered_limit", price, qty, reason=reason)
                         return
@@ -671,7 +684,9 @@ class Engine:
         if gap_exit and await self.check_exit():
             return
         cap = D(trade.seed) * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
-        maxed = trade.adds >= 4 or cap - pos.margin < self.exchange.market_step * pos.entry / LEVERAGE
+        estimate = self.ask if self.fresh_quote() else pos.entry
+        minimum_margin = self.exchange.minimum_opening_quantity(estimate) * estimate / LEVERAGE
+        maxed = trade.adds >= 4 or cap - pos.margin < minimum_margin
         if trade.phase == "recovery" or maxed:
             if not D(trade.recovery_budget):
                 trade.recovery_budget = str(pos.margin)
@@ -681,7 +696,7 @@ class Engine:
             if pos.liquidation and pos.direction * (stop - pos.liquidation) <= 0:
                 self.order_skipped("stop", trade.anchor, "trigger_beyond_liquidation",
                                    trigger_price=stop, liquidation_price=pos.liquidation)
-                raise ValueError("손절 트리거가 청산가 너머야. Binance 앱에서 포지션 확인 필요")
+                raise ValueError("손절 트리거가 청산가 너머야. Bitget 앱에서 포지션 확인 필요")
             if stop > 0:
                 previous = self.orders.get("stop")
                 kind = ("stop_triggered_limit" if previous and previous.kind == "stop_triggered_limit"
@@ -762,7 +777,7 @@ class Engine:
                                margin=margin, estimate=estimate, detail=str(exc))
             raise
 
-    async def handle_candle(self, candle, event_at):
+    def handle_range_candle(self, candle):
         self.candles[candle.start] = candle
         keep_after = candle.start - 600_000
         self.candles = {start: row for start, row in self.candles.items()
@@ -772,9 +787,12 @@ class Engine:
             self.observe_range(candle)
             if (self.range_dirty and not was_dirty) or (not old_gap and self.range_gap()):
                 self.signal("sync")
+
+    async def handle_candle(self, candle, event_at):
         cfg = self.config
         now = int(time.time() * 1000) + self.exchange.clock_offset
-        if now - event_at > 3500 or not candle.signal or candle.volume < cfg.volume:
+        if (not self.signal_online or now - event_at > 3500 or not candle.signal
+                or candle.volume < cfg.volume):
             return
         if candle.start > self.alerted:
             self.alerted = candle.start
@@ -788,17 +806,23 @@ class Engine:
             await self.enter(candle)
         elif self.can_add(candle.start) and self.position.direction == -candle.signal:
             if not (self.trade.phase == "rotation" and self.range_gap() and await self.check_exit()):
-                await self.add(candle.start, candle.close, reason=self.candle_context(candle))
+                await self.add(candle.start, reason=self.candle_context(candle))
 
     async def enter(self, candle):
+        if not self.fresh_quote():
+            self.order_skipped("entry", candle.start, "stale_execution_quote")
+            return
         seed, available = await self.exchange.balance()
+        if not self.signal_online or not self.fresh_quote():
+            self.order_skipped("entry", candle.start, "execution_feed_unavailable")
+            return
+        estimate = self.ask
         margin = seed * self.settings.entry_pct / 100
         if margin <= 0 or margin > available:
             self.order_skipped("entry", candle.start, "insufficient_margin",
                                required=margin, available=available)
             return
         direction = -candle.signal
-        estimate = self.ask if self.fresh_quote() else candle.close
         qty = self.opening_qty("entry", candle.start, margin, estimate)
         if qty * estimate > self.exchange.max_notional:
             self.order_skipped("entry", candle.start, "max_notional",
@@ -808,15 +832,18 @@ class Engine:
         await self.market("entry", qty, "BUY" if direction == 1 else "SELL", False, candle.start,
                           reason=self.candle_context(candle))
 
-    async def add(self, candle_start, reference_price, *, reason):
+    async def add(self, candle_start, *, reason):
         seed, cfg, pos = D(self.trade.seed), self.config, self.position
         cap = seed * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
         remaining_margin = cap - pos.margin
         margin = min(pos.margin, remaining_margin)
         if margin <= 0 or "stop" in self.orders:
             return
-        estimate = self.ask if self.fresh_quote() else reference_price
-        minimum_margin = self.exchange.market_min * estimate / LEVERAGE
+        if not self.fresh_quote():
+            self.order_skipped("add", candle_start, "stale_execution_quote")
+            return
+        estimate = self.ask
+        minimum_margin = self.exchange.minimum_opening_quantity(estimate) * estimate / LEVERAGE
         if minimum_margin > remaining_margin:
             self.order_skipped("add", candle_start, "margin_cap",
                                required=minimum_margin, remaining_margin=remaining_margin)
@@ -840,6 +867,10 @@ class Engine:
                                before_qty=pos.qty, remaining_qty=self.position.qty)
             self.signal("sync")
             return
+        if not self.fresh_quote() or (reason["rule"] == "volume_signal" and not self.signal_online):
+            self.order_skipped("add", candle_start, "execution_feed_unavailable")
+            self.signal("sync")
+            return
         await self.market("add", qty, "BUY" if pos.direction == 1 else "SELL", False, candle_start,
                           reason=reason)
 
@@ -859,7 +890,7 @@ class Engine:
             reason = {"rule": "loss_roe", "target_roe": threshold, "observed_roe": observed,
                       "quote": quote, "candle_time": minute}
             audit("loss_roe_add_signal", **reason)
-            await self.add(minute, quote, reason=reason)
+            await self.add(minute, reason=reason)
 
     async def check_exit(self):
         pos = self.position
