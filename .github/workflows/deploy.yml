@@ -40,6 +40,25 @@ jobs:
           umask 077
           printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
           printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
           git archive HEAD | ssh -T -i "$ssh_dir/key" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \

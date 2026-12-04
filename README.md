@@ -24,7 +24,7 @@ Repository secrets에는 배포용 값만 설정한다.
 | `EC2_HOST` | SSH 접속용 EC2 퍼블릭 DNS 또는 주소 |
 | `EC2_USER` | EC2 SSH 계정 |
 | `EC2_SSH_PRIVATE_KEY` | 계정의 authorized_keys에 대응하는 배포용 SSH 개인키 |
-| `EC2_SSH_KNOWN_HOSTS` | EC2 호스트 공개키를 검증한 known_hosts 행 |
+| `EC2_SSH_KNOWN_HOSTS` | 검증한 EC2 known_hosts 행 또는 EC2의 단일 ED25519 호스트 공개키 |
 
 EC2에 Docker와 Compose 플러그인을 설치한 뒤 Actions에서 **Deploy to
 EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BINANCE_ENV`와
