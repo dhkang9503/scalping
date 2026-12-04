@@ -33,7 +33,7 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 🎯 <b>익절과 손절</b>
 <code>/set first_roe 40</code> — 첫 비중 익절 +40% ROE
 <code>/set rotation_roe 10</code> — 순환매 익절 +10% ROE
-<code>/set gap_pct 0.4</code> — 5봉 예외 기준 0.4%
+<code>/set gap_pct 0.4</code> — 진입 후 고점·저점 대비 평단 괴리율 0.4%
 <code>/set runner_extra_roe 10</code> — 멘징 후 잔량의 추가 익절 목표 +10%p
 <code>/set stop_roe -100</code> — 손절 −100% ROE
 <code>/set stop_kind limit</code> — 지정가 손절. 시장가는 <code>market</code>
@@ -83,8 +83,9 @@ def fill_alert(event):
         rule = reason.get("rule")
         if rule == "runner_tp":
             detail = f"🎯 멘징 잔량 익절 기준 · 멘징 체결 대비 {roe}%p"
-        elif rule == "five_bar_tp":
-            detail = f"🎯 5봉 괴리율 {D(reason['gap_pct']):f}% 조건 · {roe}% ROE"
+        elif rule in {"range_gap_tp", "five_bar_tp"}:
+            extreme = "고점" if event["direction"] == -1 else "저점"
+            detail = f"🎯 {extreme} 대비 평단 {D(reason['gap_pct']):.2f}% 불리 · {roe}% ROE"
         elif rule == "first_tp":
             detail = f"🎯 첫 비중 익절 기준 {roe}% ROE"
         else:
@@ -131,7 +132,7 @@ def settings_message(active, saved, *, mode, ready):
         "🎯 <b>익절과 손절</b>\n"
         f"첫 비중 {display('first_roe', '%', signed=True)} ROE · "
         f"순환매 {display('rotation_roe', '%', signed=True)} ROE\n"
-        f"5봉 괴리율 {display('gap_pct', '%')} · "
+        f"진입 후 고점·저점 괴리율 {display('gap_pct', '%')} · "
         f"손절 {display('stop_roe', '%', signed=True)} ROE {display('stop_kind')}\n"
         f"멘징 후 {display('recovery_keep_pct', '%')} 유지 · "
         f"추가 목표 {display('runner_extra_roe', '%p', signed=True)} ROE\n"

@@ -37,7 +37,7 @@ async def run(env, store):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(engine.run())
             tasks.create_task(engine.timer())
-            tasks.create_task(exchange.stream("kline", engine.on_candle))
+            tasks.create_task(exchange.stream("kline", engine.on_candle, engine.on_candle_connection))
             tasks.create_task(exchange.stream("book", engine.on_book))
             tasks.create_task(exchange.stream("user", engine.on_account, engine.on_connection))
             tasks.create_task(telegram.send())

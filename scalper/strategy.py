@@ -67,12 +67,8 @@ class Position:
         return self.size * self.entry / LEVERAGE
 
 
-def unfavorable_gap(candles, anchor, position, gap):
-    window = [c for c in candles if anchor <= c.start < anchor + 5 * 60_000]
-    if not window:
-        return False
-    if position.direction == -1:
-        high = max(c.high for c in window)
-        return high > position.entry and (high - position.entry) / high * 100 >= gap
-    low = min(c.low for c in window)
-    return low < position.entry and (position.entry - low) / low * 100 >= gap
+def unfavorable_gap_pct(position, high, low):
+    extreme = high if position.direction == -1 else low
+    if not extreme or not position.entry:
+        return D(0)
+    return max(D(0), (position.entry - extreme) * position.direction / extreme * 100)

@@ -146,10 +146,17 @@ class Binance:
         }
 
     async def candles(self, start):
-        rows = await self.req("GET", "/fapi/v1/klines", symbol=SYMBOL, interval="1m",
-                              startTime=start, endTime=start + 300_000 - 1, limit=5)
-        return [Candle(row[0], *(D(row[index]) for index in (1, 2, 3, 4, 5)))
-                for row in rows]
+        end = int(time.time() * 1000) + self.clock_offset
+        page_minutes = 1000
+        candles = []
+        while start <= end:
+            page_end = min(end, start + page_minutes * 60_000 - 1)
+            rows = await self.req("GET", "/fapi/v1/klines", symbol=SYMBOL, interval="1m",
+                                  startTime=start, endTime=page_end, limit=page_minutes)
+            candles.extend(Candle(row[0], *(D(row[i]) for i in (1, 2, 3, 4, 5)))
+                           for row in rows)
+            start = page_end + 1
+        return candles
 
     def opening_quantity(self, margin, estimate):
         qty = down(margin * LEVERAGE / estimate, self.market_step)

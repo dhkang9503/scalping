@@ -10,7 +10,7 @@ import aiohttp
 from .binance import ExchangeError
 from .settings import Settings
 from .strategy import (Candle, D, LEVERAGE, SYMBOL, Position, down, price_at_roe, roe_at,
-                       recovery_price, unfavorable_gap)
+                       recovery_price, unfavorable_gap_pct)
 from .telegram import HELP_MESSAGE, fill_alert, settings_message, volume_alert
 
 
@@ -43,6 +43,9 @@ class Trade:
     recovery_budget: str = "0"
     phase: str = "rotation"
     runner_anchor: str = "0"
+    range_high: str = "0"
+    range_low: str = "0"
+    range_through: int | None = None
 
 
 @dataclass
@@ -86,7 +89,8 @@ class Engine:
         self.consumed = saved.get("consumed", -1)
         self.position = Position()
         self.candles = {}
-        self.loaded_anchor = None
+        self.range_dirty = True
+        self.candle_online = False
         self.bid = self.ask = D(0)
         self.book_at = 0.0
         self.alerted = -1
@@ -156,6 +160,12 @@ class Engine:
     async def on_candle(self, event):
         if event.get("e") == "kline":
             self.queue.put_nowait(("candle", (Candle.from_event(event), event["E"])))
+
+    async def on_candle_connection(self, connected):
+        self.candle_online = connected
+        self.range_dirty = True
+        if connected and self.trade:
+            self.signal("sync")
 
     async def command(self, message):
         result = asyncio.get_running_loop().create_future()
@@ -443,6 +453,8 @@ class Engine:
                 self.trade.known_qty = str(self.position.size)
                 if self.trade.phase == "rotation" and self.position.size <= D(self.trade.base_qty):
                     self.trade.adds = 0
+        if self.trade and self.position.size and self.trade.phase == "rotation":
+            await self.load_window()
         if not self.ready and self.user_online:
             audit("sync_ready", position_qty=self.position.qty, mode=self.mode)
         self.ready = self.user_online
@@ -450,18 +462,57 @@ class Engine:
         if self.trade and self.trade.phase == "reenter":
             await self.reenter()
         elif self.trade and self.position.size:
-            await self.load_window()
             await self.plan_orders()
         elif self.orders:
             await self.cancel_order("profit")
             await self.cancel_order("stop")
 
-    async def load_window(self):
-        if self.loaded_anchor == self.trade.anchor:
+    def observe_range(self, candle):
+        trade = self.trade
+        if candle.start < trade.anchor:
             return
-        for candle in await self.exchange.candles(self.trade.anchor):
-            self.candles.setdefault(candle.start, candle)
-        self.loaded_anchor = self.trade.anchor
+        trade.range_high = str(max(D(trade.range_high), candle.high))
+        low = D(trade.range_low)
+        trade.range_low = str(min(low, candle.low) if low else candle.low)
+        previous = trade.range_through
+        next_start = trade.anchor if previous is None else previous + 60_000
+        if candle.start > next_start:
+            self.range_dirty = True
+        elif previous is None or candle.start > previous:
+            trade.range_through = candle.start
+
+    async def load_window(self):
+        if not self.range_dirty and self.candle_online:
+            return
+        trade = self.trade
+        start = trade.anchor if trade.range_through is None else trade.range_through
+        self.range_dirty = False
+        try:
+            candles = await self.exchange.candles(start)
+        except NETWORK:
+            self.range_dirty = True
+            raise
+        for candle in candles:
+            self.observe_range(candle)
+        if not candles and trade.range_through is None:
+            self.range_dirty = True
+        audit("position_range_restored", anchor=trade.anchor, through=trade.range_through,
+              high=trade.range_high, low=trade.range_low, incomplete=self.range_dirty)
+
+    def range_gap(self):
+        trade = self.trade
+        gap = unfavorable_gap_pct(self.position, D(trade.range_high), D(trade.range_low))
+        return gap if gap > 0 and gap >= self.config.gap_pct else D(0)
+
+    def reset_range(self, report, pending):
+        trade = self.trade
+        update_time = report.get("updateTime")
+        trade.anchor = int(update_time) // 60_000 * 60_000 if update_time else pending["candle"]
+        trade.range_high = trade.range_low = "0"
+        trade.range_through = None
+        self.range_dirty = True
+        for candle in sorted(self.candles.values(), key=lambda row: row.start):
+            self.observe_range(candle)
 
     async def resolve_market(self, report=None):
         pending = self.pending
@@ -501,14 +552,15 @@ class Engine:
                 self.trade = None
         elif kind == "entry":
             self.trade.base_qty = str(self.position.size)
+            self.reset_range(report, pending)
         elif kind == "add":
             self.trade.adds += 1
-            self.trade.anchor = pending["candle"]
+            self.reset_range(report, pending)
             self.trade.phase = "rotation"
         elif kind == "reentry":
             self.trade.retries += 1
             self.trade.phase = "recovery"
-            self.trade.anchor = pending["candle"]
+            self.reset_range(report, pending)
         if self.trade:
             self.trade.known_qty = str(self.position.size)
         self.save()
@@ -611,6 +663,9 @@ class Engine:
                                    reason=stop.reason)
             return
         pos, trade, cfg = self.position, self.trade, self.config
+        gap_exit = trade.phase == "rotation" and self.range_gap()
+        if gap_exit and await self.check_exit():
+            return
         cap = D(trade.seed) * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
         maxed = trade.adds >= 4 or cap - pos.margin < self.exchange.market_step * pos.entry / LEVERAGE
         if trade.phase == "recovery" or maxed:
@@ -633,6 +688,9 @@ class Engine:
         elif not await self.cancel_order("stop"):
             return
         if self.position != pos or self.pending:
+            return
+        if gap_exit:
+            await self.cancel_order("profit")
             return
 
         if trade.phase == "recovery":
@@ -697,9 +755,13 @@ class Engine:
     async def handle_candle(self, candle, event_at):
         self.candles[candle.start] = candle
         keep_after = candle.start - 600_000
-        anchor = self.trade.anchor if self.trade else -10**8
         self.candles = {start: row for start, row in self.candles.items()
-                        if start >= keep_after or anchor <= start < anchor + 300_000}
+                        if start >= keep_after}
+        if self.trade and self.trade.phase == "rotation" and self.position.size:
+            was_dirty, old_gap = self.range_dirty, self.range_gap()
+            self.observe_range(candle)
+            if (self.range_dirty and not was_dirty) or (not old_gap and self.range_gap()):
+                self.signal("sync")
         cfg = self.config
         now = int(time.time() * 1000) + self.exchange.clock_offset
         if now - event_at > 3500 or not candle.signal or candle.volume < cfg.volume:
@@ -717,7 +779,8 @@ class Engine:
         elif (self.mode == "auto" and self.trade and self.position.size
               and self.trade.phase in {"rotation", "runner"} and self.trade.adds < 4
               and self.position.direction == -candle.signal):
-            await self.add(candle)
+            if not (self.trade.phase == "rotation" and self.range_gap() and await self.check_exit()):
+                await self.add(candle)
 
     async def enter(self, candle):
         seed, available = await self.exchange.balance()
@@ -768,19 +831,32 @@ class Engine:
     async def check_exit(self):
         pos = self.position
         if (not self.can_order or self.mode != "auto" or not self.trade or not pos.size
-                or self.trade.phase != "rotation" or pos.size > D(self.trade.base_qty)
-                or not self.fresh_quote()):
-            return
-        gap = unfavorable_gap(self.candles.values(), self.trade.anchor, pos, self.config.gap_pct)
-        threshold = self.config.rotation_roe if gap else self.config.first_roe
+                or self.trade.phase != "rotation" or not self.fresh_quote()):
+            return False
+        gap = self.range_gap()
+        if not gap and pos.size > D(self.trade.base_qty):
+            return False
+        cfg = self.config
+        threshold = cfg.rotation_roe if gap else cfg.first_roe
         quote = self.bid if pos.direction == 1 else self.ask
         observed = roe_at(pos.entry, pos.direction, quote)
-        if observed > threshold:
-            if await self.cancel_order("profit") and await self.cancel_order("stop"):
-                if self.position == pos:
-                    reason = {"rule": "five_bar_tp" if gap else "first_tp", "target_roe": threshold,
-                              "observed_roe": observed, "quote": quote, "gap_pct": self.config.gap_pct}
-                    await self.market("exit", pos.size, self.exit_side, True, reason=reason)
+        if observed < threshold or (not gap and observed == threshold):
+            return False
+        if (await self.cancel_order("profit") and self.position == pos
+                and await self.cancel_order("stop") and self.position == pos):
+            quote = self.bid if pos.direction == 1 else self.ask
+            observed = roe_at(pos.entry, pos.direction, quote)
+            if not self.fresh_quote() or observed < threshold or (not gap and observed == threshold):
+                self.signal("sync")
+                return True
+            reason = {"rule": "range_gap_tp" if gap else "first_tp", "target_roe": threshold,
+                      "observed_roe": observed, "quote": quote}
+            if gap:
+                reason.update(gap_pct=gap, gap_threshold=cfg.gap_pct, anchor=self.trade.anchor)
+            await self.market("exit", pos.size, self.exit_side, True, reason=reason)
+        elif self.position != pos:
+            self.signal("sync")
+        return True
 
     async def reenter(self):
         trade = self.trade
