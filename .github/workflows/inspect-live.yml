@@ -54,5 +54,5 @@ jobs:
             -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" '
             set -eu
             systemctl show scalping.service -p ActiveState,SubState,ActiveEnterTimestamp --no-pager
-            sudo -n journalctl -u scalping.service --since "90 minutes ago" --utc --no-pager -o short-iso -g "trade_event|Binance user stream" | tail -n 125
+            sudo -n journalctl -u scalping.service --since "2026-12-04 08:32:00 UTC" --until "2026-12-04 08:38:00 UTC" --utc --no-pager -o short-iso -g "trade_event|Binance user stream"
           '
