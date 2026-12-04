@@ -1,23 +1,7 @@
-name: Deploy to EC2
+name: Start live scalper once
 on:
-  workflow_dispatch:
-    inputs:
-      binance_env:
-        description: Binance environment matching the EC2 .env
-        required: true
-        type: choice
-        default: testnet
-        options:
-          - testnet
-          - live
-      operation:
-        description: Validate credentials and stage the release, or start the service
-        required: true
-        type: choice
-        default: start
-        options:
-          - prepare
-          - start
+  push:
+    branches: [ops/live-start-136480b]
 permissions:
   contents: read
 concurrency:
@@ -25,14 +9,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
+    if: github.event.before == '136480b592c262e63c3a76cfa060ba93e139d043' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Deploy checked-out revision
         shell: bash
         env:
-          TARGET_BINANCE_ENV: ${{ inputs.binance_env }}
-          DEPLOY_OPERATION: ${{ inputs.operation }}
+          TARGET_BINANCE_ENV: live
+          DEPLOY_OPERATION: start
           RELEASE_REVISION: ${{ github.sha }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
