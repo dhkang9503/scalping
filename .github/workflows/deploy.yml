@@ -1,6 +1,15 @@
 name: Deploy to EC2
 on:
   workflow_dispatch:
+    inputs:
+      binance_env:
+        description: Binance environment matching the EC2 .env
+        required: true
+        type: choice
+        default: testnet
+        options:
+          - testnet
+          - live
 permissions:
   contents: read
 concurrency:
@@ -14,6 +23,7 @@ jobs:
       - name: Deploy checked-out revision
         shell: bash
         env:
+          TARGET_BINANCE_ENV: ${{ inputs.binance_env }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
@@ -23,6 +33,7 @@ jobs:
           : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
           : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
           : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$TARGET_BINANCE_ENV" == testnet || "$TARGET_BINANCE_ENV" == live ]]
           [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
           ssh_dir=$(mktemp -d)
           trap 'rm -rf "$ssh_dir"' EXIT
@@ -31,13 +42,16 @@ jobs:
           printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           git archive HEAD | ssh -T -i "$ssh_dir/key" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" '
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            "TARGET_BINANCE_ENV=$TARGET_BINANCE_ENV "'
             set -eu
             install -d -m 700 "$HOME/scalping"
             cd "$HOME/scalping"
             test -s .env
             tar -xf -
             docker compose config --quiet
-            docker compose up -d --build
+            docker compose build
+            docker compose run --rm -T --no-deps scalper python -m scalper --check-env "$TARGET_BINANCE_ENV"
+            docker compose up -d --no-build --wait --wait-timeout 30
             docker compose ps
           '

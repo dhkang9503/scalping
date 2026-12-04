@@ -27,7 +27,9 @@ Repository secrets에는 배포용 값만 설정한다.
 | `EC2_SSH_KNOWN_HOSTS` | EC2 호스트 공개키를 검증한 known_hosts 행 |
 
 EC2에 Docker와 Compose 플러그인을 설치한 뒤 Actions에서 **Deploy to
-EC2**를 수동 실행한다. 배포는 `~/scalping/.env`와 Compose 볼륨을 유지한다.
+EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BINANCE_ENV`와
+같아야 한다. 거래소 계정 설정과 Telegram 토큰을 확인한 뒤 서비스를 시작한다.
+배포는 `~/scalping/.env`와 Compose 볼륨을 유지한다.
 수동 실행은 `docker compose up -d --build`, 로그는 `docker compose logs
 -f scalper`다. 동일 계정 및 종목에서 서비스 한 개만 실행한다.
 
