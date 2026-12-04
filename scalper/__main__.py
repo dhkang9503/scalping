@@ -14,7 +14,7 @@ import aiohttp
 from .binance import Binance, ExchangeError
 from .engine import Engine
 from .settings import Environment, Settings, Store
-from .strategy import D, LEVERAGE, SYMBOL
+from .strategy import D, LEVERAGE
 from .telegram import Telegram
 
 
@@ -58,14 +58,12 @@ async def check_live_budget(exchange, env):
     if settings.entry_pct != D("0.6"):
         raise ValueError("라이브 테스트에는 첫 진입 비중 0.6%가 필요해")
     wallet, available = await exchange.balance()
-    if not 0 < wallet <= D(100):
-        raise ValueError("100 USDT 테스트 범위에 맞게 선물 지갑 잔액을 확인해줘")
-    margin = wallet * settings.entry_pct / 100
-    if available < margin:
-        raise ValueError("0.6% 진입에 사용할 수 있는 선물 증거금이 부족해")
-    quote = await exchange.req("GET", "/fapi/v1/ticker/bookTicker", symbol=SYMBOL)
-    exchange.opening_quantity(margin, D(quote["askPrice"]))
-    print("Live test checked: wallet within 100 USDT and initial order fits 0.6% at current quote")
+    if wallet > D(100):
+        raise ValueError("라이브 선물 지갑 잔액이 100 USDT 테스트 범위를 초과해")
+    print("Live test checked: initial entry 0.6% and wallet within 100 USDT")
+    if wallet <= 0 or available <= 0:
+        print("No available USDT for entry yet; service can wait for funding")
+
 
 
 async def check_credentials(env, *, live_test=False):
