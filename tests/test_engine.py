@@ -92,14 +92,15 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.alerts = []
         self.engine = Engine(self.exchange, self.store, self.alerts.append)
         self.engine.user_online = self.engine.validated = self.engine.ready = True
+        self.engine.candle_online = True
         self.engine.bid = self.engine.ask = D(100000)
         self.engine.book_at = time.monotonic()
         self.minute = 60_000
 
-    async def candle(self, offset=0):
+    async def candle(self, offset=0, *, high="100100", volume=2000):
         t = self.minute + offset * 60_000
-        await self.engine.handle_candle(Candle(t, D(99900), D(101000), D(99800),
-                                               D(100000), D(2000)), int(time.time() * 1000))
+        await self.engine.handle_candle(Candle(t, D(99900), D(high), D(99800),
+                                               D(100000), D(volume)), int(time.time() * 1000))
         await self.engine.reconcile()
 
     async def max_position(self):
@@ -242,15 +243,99 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("순환매 부분익절", self.alerts[-1])
         self.assertIn("+10% ROE", self.alerts[-1])
 
-    async def test_first_position_exit_includes_five_bar_trigger(self):
+    async def test_first_position_exit_uses_high_after_five_bars(self):
         await self.candle()
+        for minute in range(1, 8):
+            await self.candle(minute, high="100600" if minute == 7 else "100100", volume=0)
+        for minute in range(8, 20):
+            await self.candle(minute, volume=0)
         self.engine.ask = D("99800")
         self.exchange.pin = D("99800")
         with self.assertLogs("scalper.engine", "INFO") as logs:
             await self.engine.check_exit()
         self.assertIn("전량 익절", self.alerts[-1])
-        self.assertIn("5봉 괴리율 0.4% 조건 · +10% ROE", self.alerts[-1])
+        self.assertIn("고점 대비 평단 0.60% 불리 · +10% ROE", self.alerts[-1])
         self.assertIn('"observed_roe": "20.000"', "\n".join(logs.output))
+
+    async def test_new_range_resets_on_add_and_closes_entire_size_at_ten_roe(self):
+        await self.candle(high="100800")
+        self.assertTrue(self.engine.range_gap())
+        await self.candle(1)
+        self.assertFalse(self.engine.range_gap())
+        self.assertEqual(self.engine.trade.range_high, "100100")
+        partial = self.engine.orders["profit"]
+        await self.candle(2, high="100600", volume=0)
+        self.assertEqual(self.exchange.orders[partial.id]["status"], "CANCELED")
+        self.assertNotIn("profit", self.engine.orders)
+        self.engine.ask = self.exchange.pin = D(99900)
+        self.assertTrue(await self.engine.check_exit())
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".012"), True))
+        self.assertIn("전량 익절", self.alerts[-1])
+
+    async def test_restart_recovers_range_and_cancels_legacy_partial_order(self):
+        await self.candle()
+        await self.candle(1)
+        state = self.store.load("engine")
+        for name in ("range_high", "range_low", "range_through"):
+            del state["trade"][name]
+        self.store.save("engine", state)
+        partial = self.engine.orders["profit"]
+        anchor = self.minute + 60_000
+        self.exchange.candles = AsyncMock(return_value=[
+            Candle(anchor + minute * 60_000, D(100000), D(100600 if minute == 6 else 100100),
+                   D(99900), D(100000), D(0))
+            for minute in range(7)
+        ])
+        restarted = Engine(self.exchange, self.store, self.alerts.append)
+        restarted.user_online = restarted.validated = True
+        await restarted.reconcile()
+        self.exchange.candles.assert_awaited_once_with(anchor)
+        self.assertTrue(restarted.range_gap())
+        self.assertEqual(self.exchange.orders[partial.id]["status"], "CANCELED")
+        self.assertEqual(restarted.trade.range_high, "100600")
+
+    async def test_full_exit_uses_residual_when_partial_fills_during_cancel(self):
+        await self.candle()
+        await self.candle(1)
+        order = self.engine.orders["profit"]
+        cancel = self.exchange.cancel
+
+        async def cancel_with_race(target):
+            if target.id == order.id:
+                self.exchange.fill(order, D(".006"), D("-.006"), D(99900))
+                return self.exchange.orders[order.id]
+            return await cancel(target)
+
+        self.exchange.cancel = cancel_with_race
+        self.engine.ask = self.exchange.pin = D(99900)
+        await self.candle(2, high="100600", volume=0)
+        await self.engine.reconcile()
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".006"), True))
+        self.assertEqual(len(self.exchange.market_calls), 3)
+        self.assertEqual(self.exchange.pos, Position())
+
+    async def test_long_uses_running_low_to_close_at_ten_roe(self):
+        await self.engine.handle_candle(
+            Candle(self.minute, D("100200"), D("100300"), D("99400"), D(100000), D(2000)),
+            int(time.time() * 1000),
+        )
+        self.engine.bid = self.exchange.pin = D(100100)
+        await self.engine.reconcile()
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".006"), True))
+        self.assertIn("저점 대비 평단 0.60% 불리", self.alerts[-1])
+
+    async def test_fill_candle_anchor_uses_exchange_update_time(self):
+        submit = self.exchange.submit_market
+
+        async def fills_in_next_candle(*args):
+            result = await submit(*args)
+            result["updateTime"] = self.minute + 60_000
+            return result
+
+        self.exchange.submit_market = fills_in_next_candle
+        await self.candle(high="100800")
+        self.assertEqual(self.engine.trade.anchor, self.minute + 60_000)
+        self.assertEqual(self.engine.trade.range_high, "0")
 
     async def test_eligible_signal_with_no_margin_logs_skip_only(self):
         self.exchange.balance = AsyncMock(return_value=(D(1000), D(0)))

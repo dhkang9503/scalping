@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from scalper.binance import Binance
 from scalper.strategy import D
@@ -80,3 +80,17 @@ class BinanceLeverageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "최대 레버리지는 50배"):
             await self.binance.initialize()
         self.assert_no_exchange_writes()
+
+    async def test_candle_backfill_pages_through_current_minute(self):
+        start = 60_000
+        end = start + 1000 * 60_000
+        sample = ["100000", "100500", "99900", "100100", "1"]
+        self.binance.req = AsyncMock(side_effect=[[[start, *sample]], [[end, *sample]]])
+        with patch("scalper.binance.time.time", return_value=end / 1000):
+            candles = await self.binance.candles(start)
+        self.assertEqual([candle.start for candle in candles], [start, end])
+        self.assertEqual(
+            [(call.kwargs["startTime"], call.kwargs["endTime"])
+             for call in self.binance.req.await_args_list],
+            [(start, end - 1), (end, end)],
+        )
