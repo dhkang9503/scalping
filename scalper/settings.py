@@ -1,0 +1,104 @@
+import os
+import sqlite3
+from dataclasses import asdict, dataclass, replace
+from decimal import Decimal, InvalidOperation
+import json
+from pathlib import Path
+
+
+D = Decimal
+
+
+@dataclass(frozen=True)
+class Settings:
+    volume: Decimal = D("2000")
+    entry_pct: Decimal = D("0.5")
+    max_margin_pct: Decimal = D("8")
+    recovery_keep_pct: Decimal = D("1")
+    first_roe: Decimal = D("40")
+    rotation_roe: Decimal = D("10")
+    gap_pct: Decimal = D("0.4")
+    runner_extra_roe: Decimal = D("10")
+    stop_roe: Decimal = D("-100")
+    slippage_bps: Decimal = D("2")
+    stop_kind: str = "limit"
+
+    def update(self, changes):
+        parsed = {}
+        for key, raw in changes.items():
+            if key not in self.__dataclass_fields__:
+                raise ValueError(f"설정 키 없음: {key}")
+            if key == "stop_kind":
+                if raw not in {"limit", "market"}:
+                    raise ValueError("stop_kind는 limit 또는 market")
+                parsed[key] = raw
+                continue
+            try:
+                value = D(raw)
+            except InvalidOperation:
+                raise ValueError(f"잘못된 숫자: {key}") from None
+            if not value.is_finite() or value.as_tuple().exponent < -8:
+                raise ValueError(f"지원하지 않는 숫자: {key}")
+            parsed[key] = value
+        updated = replace(self, **parsed)
+        if not (0 < updated.entry_pct <= updated.recovery_keep_pct
+                < min(updated.max_margin_pct, updated.entry_pct * 16) <= 100
+                and 0 < updated.max_margin_pct <= 100):
+            raise ValueError("비중은 0 < 첫 비중 ≤ 멘징 잔량 < 최대 진입 비중 ≤ 100 범위")
+        if min(updated.volume, updated.first_roe, updated.rotation_roe,
+               updated.runner_extra_roe) <= 0:
+            raise ValueError("거래량과 익절 기준은 양수여야 해")
+        if not (0 <= updated.gap_pct < 100
+                and -1000 <= updated.stop_roe < 0
+                and 0 <= updated.slippage_bps < 1000):
+            raise ValueError("괴리율·손절 ROE·슬리피지 범위를 확인해")
+        return updated
+
+    def dump(self):
+        return {key: str(value) for key, value in asdict(self).items()}
+
+
+@dataclass(frozen=True)
+class Environment:
+    mode: str
+    key: str
+    secret: str
+    token: str
+    user_id: int
+    chat_id: int
+    state_path: Path
+
+    @classmethod
+    def read(cls):
+        mode = os.getenv("BINANCE_ENV", "testnet")
+        if mode not in {"testnet", "live"}:
+            raise ValueError("BINANCE_ENV는 testnet 또는 live")
+        required = ("BINANCE_API_KEY", "BINANCE_API_SECRET", "TELEGRAM_BOT_TOKEN",
+                    "TELEGRAM_USER_ID")
+        missing = [name for name in required if not os.getenv(name)]
+        if missing:
+            raise ValueError(f"필수 환경변수 누락: {', '.join(missing)}")
+        user_id = int(os.environ["TELEGRAM_USER_ID"])
+        chat_id = int(os.getenv("TELEGRAM_CHAT_ID") or user_id)
+        if user_id <= 0 or chat_id <= 0:
+            raise ValueError("텔레그램 개인 채팅과 숫자 ID를 사용해")
+        return cls(mode, os.environ[required[0]], os.environ[required[1]],
+                   os.environ[required[2]], user_id, chat_id,
+                   Path(os.getenv("STATE_DB", "data/state.sqlite3")))
+
+
+class Store:
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT)")
+
+    def load(self, key, default=None):
+        row = self.db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def save(self, key, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)",
+                            (key, json.dumps(value, default=str)))

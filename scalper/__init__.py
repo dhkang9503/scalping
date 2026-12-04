@@ -1,0 +1,1 @@
+"""BTCUSDT futures scalper."""

@@ -1,0 +1,199 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from scalper.engine import Engine
+from scalper.settings import Store
+from scalper.strategy import Candle, D, LEVERAGE, Position, down, up, recovery_price
+
+
+class Exchange:
+    market_step = step = limit_min = market_min = D(".001")
+    max_notional = D("100000")
+    taker = D(".0005")
+    clock_offset = 0
+
+    def __init__(self):
+        self.pos = Position()
+        self.orders = {}
+        self.market_calls = []
+        self.fill_details = {}
+        self.pin = D(100000)
+
+    async def position(self):
+        return self.pos
+
+    async def balance(self):
+        return D(1000), D(1000)
+
+    async def candles(self, start):
+        return []
+
+    def opening_quantity(self, margin, estimate):
+        return down(margin * LEVERAGE / estimate, self.market_step)
+
+    def exit_price(self, direction, price):
+        tick = D(".1")
+        return up(price, tick) if direction == 1 else down(price, tick)
+
+    async def submit_market(self, oid, side, qty, reduce):
+        self.market_calls.append((side, qty, reduce))
+        new = self.pos.qty + (qty if side == "BUY" else -qty)
+        self.pos = Position(new, self.pos.entry if reduce and new else self.pin if new else D(0))
+        result = {"status": "FILLED", "executedQty": str(qty), "orderId": oid,
+                  "avgPrice": str(self.pin)}
+        self.orders[oid] = result
+        return result
+
+    async def submit_working(self, order):
+        data = {"algoStatus": "NEW", "actualOrderId": ""} if order.algo else {
+            "status": "NEW", "executedQty": "0", "orderId": order.id}
+        self.orders[order.id] = data
+
+    async def lookup(self, oid, algo=False):
+        return self.orders.get(oid)
+
+    async def cancel(self, order):
+        data = self.orders[order.id]
+        data["algoStatus" if order.algo else "status"] = "CANCELED"
+        return data
+
+    async def child(self, order_id):
+        return self.orders[order_id]
+
+    async def trades(self, order_id):
+        return self.fill_details[order_id]
+
+    def fill(self, order, qty, remaining, price, pnl="0"):
+        child_id = order.id if not order.algo else order.id + "_child"
+        report = {"status": "FILLED", "executedQty": str(qty), "orderId": child_id,
+                  "avgPrice": str(price), "clientOrderId": child_id}
+        self.orders[child_id] = report
+        if order.algo:
+            self.orders[order.id] = {"algoStatus": "FINISHED", "actualOrderId": child_id}
+        self.fill_details[child_id] = [{"qty": str(qty), "realizedPnl": pnl,
+                                        "commission": "1", "commissionAsset": "USDT"}]
+        self.pos = Position(remaining, self.pos.entry if remaining else D(0))
+
+
+class EngineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / "state.db")
+        self.addCleanup(self.store.db.close)
+        self.exchange = Exchange()
+        self.alerts = []
+        self.engine = Engine(self.exchange, self.store, self.alerts.append)
+        self.engine.user_online = self.engine.validated = self.engine.ready = True
+        self.engine.bid = self.engine.ask = D(100000)
+        self.engine.book_at = time.monotonic()
+        self.minute = 60_000
+
+    async def candle(self, offset=0):
+        t = self.minute + offset * 60_000
+        await self.engine.handle_candle(Candle(t, D(99900), D(101000), D(99800),
+                                               D(100000), D(2000)), int(time.time() * 1000))
+        await self.engine.reconcile()
+
+    async def max_position(self):
+        for i in range(5):
+            await self.candle(i)
+        self.assertEqual(self.exchange.pos.size, D(".08"))
+        self.assertIn("stop", self.engine.orders)
+
+    async def test_intrabar_duplicate_and_rotation_fill(self):
+        await self.candle()
+        await self.candle()
+        self.assertEqual(self.exchange.market_calls, [("SELL", D(".005"), False)])
+        self.assertEqual(len(self.alerts), 1)
+        await self.candle(1)
+        profit = self.engine.orders["profit"]
+        self.assertEqual(profit.qty, D(".005"))
+        self.assertEqual(profit.price, D("99900"))
+        self.exchange.fill(profit, D(".005"), D("-.005"), D(99900))
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.trade.adds, 0)
+        await self.candle(2)
+        self.assertEqual(self.engine.trade.adds, 1)
+
+    async def test_weights_snapshot_and_restart(self):
+        await self.candle()
+        self.assertIn("다음", await self.engine.handle_command("/set weights 0.75 12 1.5"))
+        self.assertEqual(self.engine.config.entry_pct, D(".5"))
+        self.assertEqual(self.engine.settings.entry_pct, D(".75"))
+        saved = Engine(self.exchange, self.store, self.alerts.append)
+        self.assertEqual(saved.config.entry_pct, D(".5"))
+        self.assertEqual(saved.settings.max_margin_pct, D(12))
+        self.assertEqual(saved.settings.recovery_keep_pct, D("1.5"))
+        self.exchange.pos = Position()
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertEqual(self.engine.config.entry_pct, D(".75"))
+        await self.candle(1)
+        self.assertEqual(self.exchange.pos.size, D(".007"))
+
+    async def test_mode_changes_while_open(self):
+        await self.max_position()
+        stop_id = self.engine.orders["stop"].id
+        self.assertIn("완료", await self.engine.handle_command("/mode entry_only"))
+        self.assertNotIn("profit", self.engine.orders)
+        self.assertEqual(self.engine.orders["stop"].id, stop_id)
+        await self.candle(5)
+        self.assertEqual(len(self.exchange.market_calls), 5)
+        self.assertIn("완료", await self.engine.handle_command("/mode auto"))
+        self.assertIn("profit", self.engine.orders)
+        self.assertEqual(self.engine.orders["stop"].id, stop_id)
+
+    async def test_recovery_trims_to_one_percent_and_resumes_rotation(self):
+        await self.max_position()
+        self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
+        await self.engine.reconcile()
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.trade.retries, 1)
+        self.assertEqual(self.engine.trade.phase, "recovery")
+        recovery = self.engine.orders["profit"]
+        self.assertEqual(recovery.kind, "recovery")
+        self.assertEqual(recovery.qty, D(".07"))
+        self.exchange.fill(recovery, D(".07"), D("-.01"), recovery.price, "100")
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.trade.phase, "runner")
+        self.assertEqual(self.engine.trade.adds, 1)
+        self.assertEqual(self.exchange.pos.size, D(".01"))
+        self.assertEqual(self.engine.orders["profit"].price, recovery.price - 100)
+        self.minute = self.engine.consumed + 60_000
+        await self.candle()
+        self.assertEqual(self.exchange.pos.size, D(".02"))
+        self.assertEqual(self.engine.trade.phase, "rotation")
+        self.assertEqual(self.engine.trade.adds, 2)
+
+    async def test_fourth_full_stop_ends_trade(self):
+        await self.max_position()
+        for retry in range(4):
+            self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
+            await self.engine.reconcile()
+            await self.engine.reconcile()
+            if retry < 3:
+                self.assertEqual(self.engine.trade.retries, retry + 1)
+        self.assertIsNone(self.engine.trade)
+        self.assertEqual(len(self.exchange.market_calls), 8)
+
+    async def test_uncertain_market_resolved_without_second_submission(self):
+        oid = "sc_pending"
+        self.engine.pending = {"id": oid, "before": "0", "side": "SELL", "kind": "entry",
+                               "candle": self.minute, "entry": "0", "created": time.time()}
+        self.exchange.lookup = AsyncMock(return_value=None)
+        self.assertFalse(await self.engine.resolve_market())
+        self.assertEqual(len(self.exchange.market_calls), 0)
+        self.assertIsNotNone(self.engine.pending)
+
+
+class RecoveryPriceTests(unittest.TestCase):
+    def test_partial_exit_recovers_net_loss_both_directions(self):
+        for direction in [-1, 1]:
+            entry, qty, loss, fee = D(100000), D(".07"), D(100), D(".0005")
+            target = recovery_price(entry, direction, qty, loss, entry * qty * fee, fee, D(0))
+            net = direction * qty * (target - entry) - (target + entry) * qty * fee
+            self.assertAlmostEqual(net, loss, places=12)
