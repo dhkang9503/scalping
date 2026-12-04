@@ -1,4 +1,4 @@
-name: Deploy full rolling-range exit
+name: Deploy loss-ROE averaging trigger
 on:
   push:
     branches: [ops/live-start-136480b]
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.event.before == 'e3d61137025112af344724f37052ceb995200c3a' && github.run_attempt == '1'
+    if: github.event.before == '77749296011851f19e420255f7e99f71a8915294' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -337,6 +337,49 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.trade.anchor, self.minute + 60_000)
         self.assertEqual(self.engine.trade.range_high, "0")
 
+    async def test_loss_roe_triggers_without_volume_and_uses_same_candle_limit(self):
+        await self.candle()
+        minute = self.minute + 60_000
+        book = {"e": "bookTicker", "E": minute, "b": "100898", "a": "100899"}
+        await self.engine.on_book(book)
+        await self.engine.check_position()
+        self.assertEqual(len(self.exchange.market_calls), 1)
+
+        await self.engine.on_book({**book, "a": "100900"})
+        await self.engine.check_position()
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".005"), False))
+        self.assertIn("손실 ROE −90.0% · 물타기 기준 −90%", self.alerts[-1])
+        self.assertEqual(self.engine.consumed, minute)
+        await self.engine.check_position()
+        await self.candle(1)
+        self.assertEqual(len(self.exchange.market_calls), 2)
+
+    async def test_loss_roe_uses_existing_mode_and_max_add_limit(self):
+        await self.candle()
+        book = {"e": "bookTicker", "E": self.minute + 60_000,
+                "b": "100899", "a": "100900"}
+        await self.engine.on_book(book)
+        self.engine.mode = "entry_only"
+        await self.engine.check_position()
+        self.engine.mode = "auto"
+        self.engine.trade.adds = 4
+        await self.engine.check_position()
+        self.assertEqual(len(self.exchange.market_calls), 1)
+
+    async def test_loss_roe_does_not_retry_minimum_quantity_on_each_book_update(self):
+        await self.candle()
+
+        def reject_minimum_quantity(margin, price):
+            raise ValueError("minimum quantity")
+
+        self.exchange.opening_quantity = reject_minimum_quantity
+        await self.engine.on_book({"e": "bookTicker", "E": self.minute + 60_000,
+                                   "b": "100899", "a": "100900"})
+        with self.assertRaisesRegex(ValueError, "minimum quantity"):
+            await self.engine.check_position()
+        await self.engine.check_position()
+        self.assertEqual(len(self.exchange.market_calls), 1)
+
     async def test_eligible_signal_with_no_margin_logs_skip_only(self):
         self.exchange.balance = AsyncMock(return_value=(D(1000), D(0)))
         with self.assertLogs("scalper.engine", "INFO") as logs:
