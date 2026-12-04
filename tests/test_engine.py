@@ -112,7 +112,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.candle()
         await self.candle()
         self.assertEqual(self.exchange.market_calls, [("SELL", D(".006"), False)])
-        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.alerts, [
+            "<b>🔴 숏 신호 · BTCUSDT</b>\n📊 1분봉 양봉 · <b>2,000 BTC</b> / 기준 2,000 BTC"
+        ])
         await self.candle(1)
         profit = self.engine.orders["profit"]
         self.assertEqual(profit.qty, D(".006"))
@@ -128,6 +130,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("다음", await self.engine.handle_command("/set weights 0.75 12 1.5"))
         self.assertEqual(self.engine.config.entry_pct, D(".6"))
         self.assertEqual(self.engine.settings.entry_pct, D(".75"))
+        settings_message = await self.engine.handle_command("/settings")
+        self.assertIn("🟢 거래소 연결 완료 · 자동매매", settings_message)
+        self.assertIn("0.6% → 0.75% · 다음 타점부터", settings_message)
         saved = Engine(self.exchange, self.store, self.alerts.append)
         self.assertEqual(saved.config.entry_pct, D(".6"))
         self.assertEqual(saved.settings.max_margin_pct, D(12))
@@ -138,6 +143,17 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.config.entry_pct, D(".75"))
         await self.candle(1)
         self.assertEqual(self.exchange.pos.size, D(".007"))
+
+    async def test_help_lists_commands_without_changing_settings(self):
+        original = self.engine.settings
+        reply = await self.engine.handle_command("/help")
+        self.assertIn("BTCUSDT 봇 도움말", reply)
+        self.assertIn("<code>/set weights 0.6 8 1</code>", reply)
+        for name in original.dump():
+            self.assertIn(f"<code>/set {name} ", reply)
+        self.assertEqual(self.engine.settings, original)
+        self.assertEqual(await self.engine.handle_command("/start"),
+                         await self.engine.handle_command("/settings"))
 
     async def test_mode_changes_while_open(self):
         await self.max_position()

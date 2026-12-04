@@ -10,6 +10,7 @@ from .binance import ExchangeError
 from .settings import Settings
 from .strategy import (Candle, D, LEVERAGE, Position, down, price_at_roe, roe_at,
                        recovery_price, unfavorable_gap)
+from .telegram import HELP_MESSAGE, settings_message, volume_alert
 
 
 log = logging.getLogger(__name__)
@@ -172,15 +173,13 @@ class Engine:
     async def handle_command(self, message):
         args = message.strip().split()
         if not args:
-            return "명령: /settings, /set, /mode"
+            return "🤖 전체 명령어는 /help에서 확인해."
         verb = args[0].split("@", 1)[0]
+        if verb == "/help":
+            return HELP_MESSAGE
         if verb in {"/start", "/settings"}:
-            applied, saved = self.config.dump(), self.settings.dump()
-            lines = [f"모드 {self.mode} · 거래소 동기화 {'완료' if self.ready else '대기'}"]
-            for key, value in applied.items():
-                suffix = f" → {saved[key]} (다음 타점)" if saved[key] != value else ""
-                lines.append(f"{key} {value}{suffix}")
-            return "\n".join(lines)
+            return settings_message(self.config.dump(), self.settings.dump(),
+                                    mode=self.mode, ready=self.ready)
         if verb == "/set":
             if len(args) == 5 and args[1] == "weights":
                 changes = dict(zip(("entry_pct", "max_margin_pct", "recovery_keep_pct"), args[2:]))
@@ -199,7 +198,7 @@ class Engine:
             if not self.ready or (self.mode == "entry_only" and "profit" in self.orders):
                 return f"{self.mode} 저장. 거래소 주문 확인 대기 중"
             return f"{self.mode} 적용 완료"
-        return "명령: /settings, /set 설정 값, /mode auto|entry_only"
+        return "🤖 전체 명령어는 /help에서 확인해."
 
     async def inspect(self, order, *, cancel=False):
         """Resolve one tracked order, including the exchange child of an algo order."""
@@ -522,8 +521,7 @@ class Engine:
             return
         if candle.start > self.alerted:
             self.alerted = candle.start
-            direction = "양봉 → 숏 신호" if candle.signal > 0 else "음봉 → 롱 신호"
-            self.notify(f"BTCUSDT 1분봉 거래량 {candle.volume:,.0f} BTC · {direction}")
+            self.notify(volume_alert(candle, cfg.volume))
         if not self.can_order or candle.start <= self.consumed:
             return
         if not self.trade and not self.position.size and not self.orders:
