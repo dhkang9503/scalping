@@ -291,7 +291,7 @@ class Engine:
         if not self.user_online:
             return
         if not self.validated:
-            await self.exchange.initialize()
+            await self.exchange.initialize(configure_leverage=True)
             if not (self.trade or self.pending or self.orders) and await self.exchange.open_bot_orders():
                 raise ValueError("상태 파일에 없는 기존 봇 주문을 거래소에서 확인해")
             self.validated = True

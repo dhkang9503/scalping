@@ -62,7 +62,7 @@ class Binance:
         clock = await self.req("GET", "/fapi/v1/time")
         self.clock_offset = round(clock["serverTime"] - (before + time.time() * 1000) / 2)
 
-    async def initialize(self):
+    async def initialize(self, *, configure_leverage=False):
         await self.sync_clock()
         info, mode, configs, fees = await asyncio.gather(
             self.req("GET", "/fapi/v1/exchangeInfo"),
@@ -76,11 +76,36 @@ class Binance:
         position_mode = "헤지" if mode["dualSidePosition"] else "원웨이"
         margin_type = config["marginType"]
         leverage = D(config["leverage"])
-        if mode["dualSidePosition"] or margin_type != "CROSSED" or leverage != LEVERAGE:
+        if mode["dualSidePosition"] or margin_type != "CROSSED":
             raise ValueError(
-                "Binance BTCUSDT는 원웨이 / 크로스 / 100배가 필요해. "
+                "Binance BTCUSDT는 원웨이 / 크로스가 필요해. "
                 f"현재 설정: {position_mode} / {margin_type} / {leverage}배"
             )
+        max_notional = D(config["maxNotionalValue"])
+        if leverage != LEVERAGE:
+            position, orders, bracket_info = await asyncio.gather(
+                self.position(),
+                self.open_orders(),
+                self.req("GET", "/fapi/v1/leverageBracket", signed=True, symbol=SYMBOL),
+            )
+            if position.size or any(orders):
+                raise ValueError(
+                    f"BTCUSDT 포지션 또는 미체결 주문이 있어 {leverage}배에서 "
+                    f"{LEVERAGE}배로 자동 변경할 수 없어"
+                )
+            rows = bracket_info if isinstance(bracket_info, list) else [bracket_info]
+            brackets = next((row["brackets"] for row in rows if row["symbol"] == SYMBOL), [])
+            maximum = max((D(row["initialLeverage"]) for row in brackets), default=D(0))
+            if maximum < LEVERAGE:
+                raise ValueError(f"BTCUSDT 계좌의 최대 레버리지는 {maximum}배야")
+            if configure_leverage:
+                result = await self.req("POST", "/fapi/v1/leverage", signed=True,
+                                        symbol=SYMBOL, leverage=int(LEVERAGE))
+                if result["symbol"] != SYMBOL or D(result["leverage"]) != LEVERAGE:
+                    raise ValueError(f"Binance가 BTCUSDT {LEVERAGE}배 변경을 확인하지 않았어")
+                log.info("BTCUSDT leverage updated: %sx -> %sx", leverage, LEVERAGE)
+                leverage = LEVERAGE
+                max_notional = D(result["maxNotionalValue"])
         filters = {item["filterType"]: item
                    for symbol in info["symbols"] if symbol["symbol"] == SYMBOL
                    for item in symbol["filters"]}
@@ -91,8 +116,9 @@ class Binance:
         self.market_max = D(filters["MARKET_LOT_SIZE"]["maxQty"])
         self.limit_min = D(filters["LOT_SIZE"]["minQty"])
         self.minimum_notional = D(filters["MIN_NOTIONAL"]["notional"])
-        self.max_notional = D(config["maxNotionalValue"])
+        self.max_notional = max_notional
         self.taker = D(fees["takerCommissionRate"])
+        return leverage
 
     async def balance(self):
         balances = await self.req("GET", "/fapi/v3/balance", signed=True)
@@ -107,11 +133,14 @@ class Binance:
                                 D(row["liquidationPrice"]))
         return Position()
 
-    async def open_bot_orders(self):
-        regular, conditional = await asyncio.gather(
+    async def open_orders(self):
+        return await asyncio.gather(
             self.req("GET", "/fapi/v1/openOrders", signed=True, symbol=SYMBOL),
             self.req("GET", "/fapi/v1/openAlgoOrders", signed=True, symbol=SYMBOL),
         )
+
+    async def open_bot_orders(self):
+        regular, conditional = await self.open_orders()
         return {row["clientOrderId"] for row in regular if row["clientOrderId"].startswith("sc_")} | {
             row["clientAlgoId"] for row in conditional if row["clientAlgoId"].startswith("sc_")
         }

@@ -11,6 +11,7 @@ import aiohttp
 from .binance import Binance, ExchangeError
 from .engine import Engine
 from .settings import Environment, Store
+from .strategy import LEVERAGE
 from .telegram import Telegram
 
 
@@ -50,7 +51,7 @@ async def check_credentials(env):
         exchange = Binance(session, env)
         telegram = Telegram(session, env)
         try:
-            await exchange.initialize()
+            leverage = await exchange.initialize()
         except (ExchangeError, ValueError) as exc:
             raise SystemExit(str(exc)) from None
         except (aiohttp.ClientError, TimeoutError) as exc:
@@ -60,7 +61,10 @@ async def check_credentials(env):
             await telegram.api("getMe")
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             raise SystemExit(f"Telegram 토큰 확인 실패: {type(exc).__name__}") from None
-        print(f"Binance {env.mode}: BTCUSDT cross / one-way / 100x; Telegram getMe: OK")
+        leverage_status = f"{leverage}x" if leverage == LEVERAGE else (
+            f"currently {leverage}x, set to {LEVERAGE}x on service start"
+        )
+        print(f"Binance {env.mode}: BTCUSDT cross / one-way / {leverage_status}; Telegram getMe: OK")
 
 
 def main():

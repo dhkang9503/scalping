@@ -1,8 +1,9 @@
 # BTCUSDT 거래량 단타 봇
 
 바이낸스 USDⓈ-M BTCUSDT 무기한 선물, 크로스, 원웨이, 100배. EC2에서
-파이썬 3.12 가상환경과 systemd로 실행한다. 바이낸스 앱에서 BTCUSDT의 계좌 설정을
-먼저 확인한다. 거래소 설정이 다르면 봇은 주문을 시작하지 않는다.
+파이썬 3.12 가상환경과 systemd로 실행한다. 바이낸스는 원웨이와 크로스를
+사용한다. 서비스는 시작 시 BTCUSDT 레버리지를 100배로 맞춘다. 레버리지를
+변경해야 할 때 기존 BTCUSDT 포지션이나 미체결 주문이 있으면 시작을 보류한다.
 
 ## 환경변수
 
@@ -30,7 +31,8 @@ systemd와 비대화식 sudo 권한이 있는 EC2 계정으로 Actions의 **Depl
 EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BINANCE_ENV`와
 같아야 한다. Python 3.12 가상환경이 없으면 uv로 해당 프로젝트의 런타임을 준비한다.
 거래소 계정 설정과 Telegram 토큰을 확인한 뒤 `scalping.service`를 시작한다.
-`operation=prepare`로 실행하면 릴리스 준비와 인증 확인까지만 수행한다.
+`operation=prepare`로 실행하면 릴리스 준비, 인증 확인, 레버리지 변경 가능
+여부 조회까지만 수행한다.
 환경변수는 `~/scalping/.env`, 거래 상태는 `~/scalping/data`에 둔다.
 `systemctl status scalping.service`로 상태를 보고
 `sudo journalctl -u scalping.service -f`로 로그를 본다.
