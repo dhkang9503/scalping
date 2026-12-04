@@ -166,12 +166,48 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         original = self.engine.settings
         reply = await self.engine.handle_command("/help")
         self.assertIn("BTCUSDT 봇 도움말", reply)
+        self.assertIn("<code>/status</code>", reply)
         self.assertIn("<code>/set weights 0.6 8 1</code>", reply)
         for name in original.dump():
             self.assertIn(f"<code>/set {name} ", reply)
         self.assertEqual(self.engine.settings, original)
         self.assertEqual(await self.engine.handle_command("/start"),
                          await self.engine.handle_command("/settings"))
+
+    async def test_status_fetches_account_and_position_without_entering_order_queue(self):
+        self.exchange.balance = AsyncMock(return_value=(D(100), D("98.25")))
+        self.exchange.pos = Position(D("-.002"), D(51000), D(55000))
+        self.engine.bid, self.engine.ask = D(50923), D(50949)
+
+        message = await asyncio.wait_for(self.engine.command("/status@scalper_bot"), 1)
+
+        self.assertIn("100.0000 USDT", message)
+        self.assertIn("98.2500 USDT", message)
+        self.assertIn("숏 · 0.002 BTC", message)
+        self.assertIn("51,000.00 USDT", message)
+        self.assertIn("55,000.00 USDT", message)
+        self.assertIn("50,949.00 USDT", message)
+        self.assertIn("+0.1020 USDT", message)
+        self.assertIn("ROE +10.00%", message)
+        self.assertTrue(self.engine.queue.empty())
+        self.assertEqual(self.engine.position, Position())
+        self.assertEqual(self.exchange.market_calls, [])
+
+    async def test_status_distinguishes_flat_from_a_position_with_no_recent_quote(self):
+        self.assertIn("보유 포지션 없음", await self.engine.command("/status"))
+        self.exchange.pos = Position(D(".001"), D(51000))
+        self.engine.book_at = float("-inf")
+        message = await self.engine.command("/status")
+        self.assertIn("롱 · 0.001 BTC", message)
+        self.assertIn("실시간 호가 대기 중", message)
+        self.assertNotIn("ROE", message)
+
+    async def test_status_query_failure_does_not_suspend_order_processing(self):
+        self.exchange.balance = AsyncMock(side_effect=ExchangeError(500, "timeout", "unavailable"))
+        with self.assertLogs("scalper.engine", "WARNING"):
+            self.assertIn("조회할 수 없어", await self.engine.command("/status"))
+        self.assertTrue(self.engine.can_order)
+        self.assertTrue(self.engine.queue.empty())
 
     async def test_mode_changes_while_open(self):
         await self.max_position()

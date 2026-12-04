@@ -3,7 +3,7 @@ import logging
 
 import aiohttp
 
-from .strategy import D, SYMBOL
+from .strategy import D, LEVERAGE, SYMBOL, roe_at
 
 
 log = logging.getLogger(__name__)
@@ -16,6 +16,7 @@ class TelegramHTML(str):
 HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 
 📋 <b>조회</b>
+<code>/status</code> — 비트겟 선물 잔고와 현재 BTCUSDT 포지션 조회
 <code>/settings</code> — 현재 모드, 연결 상태, 적용 중인 설정 확인
 <code>/help</code> — 명령어 목록 보기
 
@@ -109,6 +110,34 @@ def fill_alert(event):
             lines.append(f"잔여 {remaining.normalize():f} BTC · 비중 <b>{event['remaining_pct']:.2f}%</b>")
     elif remaining:
         lines.append(f"잔여 {remaining.normalize():f} BTC")
+    return TelegramHTML("\n".join(lines))
+
+
+def account_status_message(wallet, available, position, quote):
+    lines = [
+        f"📊 <b>Bitget {SYMBOL} 상태</b>",
+        "",
+        "💰 <b>USDT 선물 잔고</b>",
+        f"지갑 잔고 <b>{wallet:,.4f} USDT</b>",
+        f"주문 가능 증거금 <b>{available:,.4f} USDT</b>",
+        "",
+        "📌 <b>현재 포지션</b>",
+    ]
+    if not position.size:
+        lines.append("보유 포지션 없음")
+    else:
+        direction = "🟢 롱" if position.direction == 1 else "🔴 숏"
+        lines.extend((f"<b>{direction} · {position.size.normalize():f} BTC</b> · 크로스 {LEVERAGE}배",
+                      f"평균 진입가 {position.entry:,.2f} USDT"))
+        if position.liquidation > 0:
+            lines.append(f"청산가 {position.liquidation:,.2f} USDT")
+        if quote is not None:
+            roe = roe_at(position.entry, position.direction, quote)
+            pnl = (quote - position.entry) * position.qty
+            lines.extend((f"청산 호가 {quote:,.2f} USDT",
+                          f"예상 미실현 손익 <b>{pnl:+.4f} USDT</b> · ROE {roe:+.2f}% (수수료 전)"))
+        else:
+            lines.append("실시간 호가 대기 중")
     return TelegramHTML("\n".join(lines))
 
 

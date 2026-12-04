@@ -11,7 +11,7 @@ from .exchange import ExchangeError
 from .settings import Settings
 from .strategy import (D, LEVERAGE, SYMBOL, Position, down, price_at_roe, roe_at,
                        recovery_price, unfavorable_gap_pct)
-from .telegram import HELP_MESSAGE, fill_alert, settings_message, volume_alert
+from .telegram import HELP_MESSAGE, account_status_message, fill_alert, settings_message, volume_alert
 
 
 log = logging.getLogger(__name__)
@@ -180,9 +180,25 @@ class Engine:
             self.signal("sync")
 
     async def command(self, message):
+        args = message.split(maxsplit=1)
+        if args and args[0].split("@", 1)[0] == "/status":
+            return await self.account_status()
         result = asyncio.get_running_loop().create_future()
         self.queue.put_nowait(("command", (message, result)))
         return await result
+
+    async def account_status(self):
+        try:
+            (wallet, available), position = await asyncio.gather(
+                self.exchange.balance(), self.exchange.position()
+            )
+        except (ValueError, ArithmeticError, KeyError, *NETWORK) as exc:
+            log.warning("Bitget account status unavailable: %s", type(exc).__name__)
+            return "⚠️ Bitget 잔고와 포지션을 조회할 수 없어. 잠시 뒤 /status를 다시 입력해."
+        quote = None
+        if position.size and position.entry > 0 and self.fresh_quote():
+            quote = self.bid if position.direction == 1 else self.ask
+        return account_status_message(wallet, available, position, quote)
 
     async def timer(self):
         while True:
