@@ -134,7 +134,7 @@ class Binance:
     async def submit_working(self, order):
         fields = {"symbol": SYMBOL, "side": order.side, "reduceOnly": "true"}
         qty, price = format(order.qty, "f"), format(order.price, "f")
-        if order.kind == "profit_limit":
+        if not order.algo:
             return await self.req("POST", "/fapi/v1/order", signed=True, **fields,
                                   type="LIMIT", timeInForce="GTC", quantity=qty,
                                   price=price, newClientOrderId=order.id)
@@ -161,7 +161,7 @@ class Binance:
 
     async def cancel(self, order):
         try:
-            if order.kind != "profit_limit":
+            if order.algo:
                 return await self.req("DELETE", "/fapi/v1/algoOrder", signed=True,
                                       clientAlgoId=order.id)
             return await self.req("DELETE", "/fapi/v1/order", signed=True, symbol=SYMBOL,

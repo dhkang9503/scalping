@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+from scalper.binance import ExchangeError
 from scalper.engine import Engine
 from scalper.settings import Store
 from scalper.strategy import Candle, D, LEVERAGE, Position, down, up, recovery_price
@@ -179,6 +180,32 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.engine.trade.retries, retry + 1)
         self.assertIsNone(self.engine.trade)
         self.assertEqual(len(self.exchange.market_calls), 8)
+
+    async def test_market_already_past_stop_places_equivalent_resting_limit(self):
+        submit = self.exchange.submit_working
+
+        async def crossed(order):
+            if order.kind == "stop_limit":
+                raise ExchangeError(400, -2021, "Order would immediately trigger")
+            return await submit(order)
+
+        self.exchange.submit_working = crossed
+        await self.max_position()
+        stop = self.engine.orders["stop"]
+        self.assertFalse(stop.algo)
+        self.assertEqual(stop.kind, "stop_triggered_limit")
+        self.assertEqual(stop.price, D("101000"))
+        self.assertEqual(stop.qty, D(".08"))
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.orders["stop"].id, stop.id)
+
+    async def test_manual_close_cancels_linked_orders_without_reentry(self):
+        await self.max_position()
+        self.exchange.pos = Position()
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(len(self.exchange.market_calls), 5)
 
     async def test_uncertain_market_resolved_without_second_submission(self):
         oid = "sc_pending"

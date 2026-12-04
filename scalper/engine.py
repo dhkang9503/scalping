@@ -57,7 +57,7 @@ class WorkingOrder:
 
     @property
     def algo(self):
-        return self.kind != "profit_limit"
+        return self.kind in {"stop_limit", "stop_market", "recovery"}
 
 
 class Engine:
@@ -247,9 +247,8 @@ class Engine:
         if trade and order.filled and report:
             if order.role == "stop" or order.kind == "recovery":
                 await self.book_recovery_pnl(report, order.entry)
-            if order.role == "stop" and not self.position.size:
-                if self.mode == "auto" and trade.retries < 3 and D(trade.loss) > 0:
-                    trade.phase = "reenter"
+            if order.role == "stop":
+                self.schedule_reentry_if_flat()
             elif order.kind == "recovery":
                 self.set_runner_if_sized(report)
             elif order.role == "profit" and self.position.size <= D(trade.base_qty):
@@ -281,6 +280,12 @@ class Engine:
             self.trade.phase = "runner"
             self.trade.runner_anchor = str(report["avgPrice"])
             self.trade.adds = 1
+
+    def schedule_reentry_if_flat(self):
+        trade = self.trade
+        if (not self.position.size and self.mode == "auto" and trade.retries < 3
+                and D(trade.loss) > 0):
+            trade.phase = "reenter"
 
     async def reconcile(self):
         if not self.user_online:
@@ -354,9 +359,12 @@ class Engine:
         if self.position.qty != expected:
             return False
         kind = pending["kind"]
-        if kind == "recovery_exit" and filled:
+        if kind in {"recovery_exit", "stop_exit"} and filled:
             await self.book_recovery_pnl(report, D(pending["entry"]))
-            self.set_runner_if_sized(report)
+            if kind == "recovery_exit":
+                self.set_runner_if_sized(report)
+            else:
+                self.schedule_reentry_if_flat()
         self.pending = None
         if not filled:
             if kind in {"entry", "reentry"}:
@@ -417,6 +425,18 @@ class Engine:
             if not e.uncertain:
                 del self.orders[role]
                 self.save()
+                if e.code == -2021:
+                    if kind == "stop_limit":
+                        await self.working(role, "stop_triggered_limit", price, qty)
+                        return
+                    if kind == "stop_market":
+                        await self.market("stop_exit", qty, self.exit_side, True)
+                        return
+                    if kind == "recovery" and self.fresh_quote():
+                        quote = self.bid if self.position.direction == 1 else self.ask
+                        if self.position.direction * (quote - price) >= 0:
+                            await self.market("recovery_exit", qty, self.exit_side, True)
+                            return
             raise
         order.submitted = True
         self.save()
@@ -442,10 +462,13 @@ class Engine:
             if pos.liquidation and pos.direction * (stop - pos.liquidation) <= 0:
                 raise ValueError("손절 트리거가 청산가 너머야. Binance 앱에서 포지션 확인 필요")
             if stop > 0:
-                await self.working("stop", f"stop_{cfg.stop_kind}", stop, pos.size)
+                previous = self.orders.get("stop")
+                kind = ("stop_triggered_limit" if previous and previous.kind == "stop_triggered_limit"
+                        else f"stop_{cfg.stop_kind}")
+                await self.working("stop", kind, stop, pos.size)
         elif not await self.cancel_order("stop"):
             return
-        if self.position != pos:
+        if self.position != pos or self.pending:
             return
 
         if trade.phase == "recovery":
