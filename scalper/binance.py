@@ -155,7 +155,8 @@ class Binance:
         qty = down(margin * LEVERAGE / estimate, self.market_step)
         if (qty < self.market_min or qty > self.market_max
                 or qty * estimate < self.minimum_notional):
-            raise ValueError("주문 비중이 Binance 최소·최대 주문 범위를 벗어나")
+            raise ValueError(f"계산 수량 {qty:f} BTC · 허용 {self.market_min:f}–{self.market_max:f} BTC · "
+                             f"계산 명목가 {qty * estimate:f} / 최소 {self.minimum_notional:f} USDT")
         return qty
 
     def exit_price(self, direction, price):

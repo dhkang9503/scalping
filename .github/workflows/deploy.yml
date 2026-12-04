@@ -1,4 +1,4 @@
-name: Update live Telegram messages
+name: Deploy trade fill notifications
 on:
   push:
     branches: [ops/live-start-136480b]
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.event.before == '35a617def0d73d63b8327d4653393f25691d3a80' && github.run_attempt == '1'
+    if: github.event.before == '48a10ed0269a43dfb39dcccce40df008362d67da' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,4 +67,7 @@ jobs:
             release=$(mktemp -d "$root/releases/$RELEASE_REVISION.XXXXXX")
             tar -xf - -C "$release"
             bash "$release/deploy/systemd.sh" "$root" "$release" "$TARGET_BINANCE_ENV" "$DEPLOY_OPERATION"
+            invocation=$(sudo -n systemctl show scalping.service --property=InvocationID --value)
+            sudo -n journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat | grep -F "\"event\": \"sync_ready\"" >/dev/null
+            printf "%s\n" "Trade event logging verified for the new service invocation"
           '

@@ -1,5 +1,6 @@
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+import json
 import logging
 import time
 from uuid import uuid4
@@ -8,18 +9,24 @@ import aiohttp
 
 from .binance import ExchangeError
 from .settings import Settings
-from .strategy import (Candle, D, LEVERAGE, Position, down, price_at_roe, roe_at,
+from .strategy import (Candle, D, LEVERAGE, SYMBOL, Position, down, price_at_roe, roe_at,
                        recovery_price, unfavorable_gap)
-from .telegram import HELP_MESSAGE, settings_message, volume_alert
+from .telegram import HELP_MESSAGE, fill_alert, settings_message, volume_alert
 
 
 log = logging.getLogger(__name__)
 FINAL = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
 NETWORK = (aiohttp.ClientError, asyncio.TimeoutError, ExchangeError)
+FILL_ALERTS = {"add", "rotation_exit", "exit", "stop_exit", "recovery_exit"}
 
 
 def client_id():
     return "sc_" + uuid4().hex[:26]
+
+
+def audit(event, **details):
+    log.info("trade_event %s", json.dumps({"event": event, "symbol": SYMBOL, **details},
+                                         default=str, ensure_ascii=False))
 
 
 @dataclass
@@ -50,11 +57,14 @@ class WorkingOrder:
     filled: D = D(0)
     entry: D = D(0)
     created: float = 0
+    before: D = D(0)
+    reason: dict = field(default_factory=dict)
+    observed: str = ""
 
     @classmethod
     def load(cls, data):
         return cls(**{**data, **{key: D(data.get(key, 0))
-                               for key in ("qty", "price", "filled", "entry")}})
+                               for key in ("qty", "price", "filled", "entry", "before")}})
 
     @property
     def algo(self):
@@ -80,6 +90,7 @@ class Engine:
         self.bid = self.ask = D(0)
         self.book_at = 0.0
         self.alerted = -1
+        self.last_skip = {}
         self.queue = asyncio.Queue()
         self.queued = set()
         self.ready = False
@@ -109,13 +120,26 @@ class Engine:
             self.queued.add(event_type)
             self.queue.put_nowait((event_type, None))
 
+    def order_skipped(self, action, trigger, reason, **details):
+        signature = (trigger, reason)
+        if self.last_skip.get(action) != signature:
+            self.last_skip[action] = signature
+            audit("order_skipped", action=action, trigger=trigger, reason=reason, **details)
+
     async def on_connection(self, connected):
+        if not connected and self.user_online:
+            audit("sync_paused", reason="user_stream_disconnected")
         self.user_online = connected
         self.ready = False
         if connected:
             self.signal("sync")
 
     async def on_account(self, event):
+        if event.get("e") == "CONDITIONAL_ORDER_TRIGGER_REJECT":
+            rejection = event.get("or", {})
+            if rejection.get("s") == SYMBOL:
+                audit("conditional_trigger_rejected", order_id=rejection.get("i"),
+                      reason=rejection.get("r"))
         if event.get("e") in {"ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE",
                              "CONDITIONAL_ORDER_TRIGGER_REJECT"}:
             self.signal("sync")
@@ -165,6 +189,8 @@ class Engine:
                 log.warning("%s: %s", action, str(e) if isinstance(e, (ValueError, ExchangeError))
                             else type(e).__name__)
                 if action == "sync" or isinstance(e, NETWORK):
+                    if self.ready:
+                        audit("sync_paused", reason=type(e).__name__, action=action)
                     self.ready = False
                 if action == "command" and not data[1].done():
                     data[1].set_result(f"변경 확인 필요: {e}" if isinstance(e, ValueError)
@@ -187,18 +213,79 @@ class Engine:
                 changes = {args[1]: args[2]}
             else:
                 return "/set 설정 값 또는 /set weights 첫비중 최대비중 멘징잔량"
+            previous = self.settings.dump()
             self.settings = self.settings.update(changes)
             self.save()
+            updated = self.settings.dump()
+            audit("settings_changed", previous={key: previous[key] for key in changes},
+                  current={key: updated[key] for key in changes}, pending=bool(self.trade))
             return "저장했어. 다음 독립 타점부터 적용해" if self.trade else "저장했어. 바로 적용해"
         if verb == "/mode" and len(args) == 2 and args[1] in {"auto", "entry_only"}:
             if self.mode != args[1]:
+                previous = self.mode
                 self.mode = args[1]
                 self.save()
+                audit("mode_changed", previous=previous, mode=self.mode, reason="telegram_command")
                 await self.reconcile()
             if not self.ready or (self.mode == "entry_only" and "profit" in self.orders):
                 return f"{self.mode} 저장. 거래소 주문 확인 대기 중"
             return f"{self.mode} 적용 완료"
         return "🤖 전체 명령어는 /help에서 확인해."
+
+    def record_fill(self, action, source, report, trade, *, loss_before=None, recovery_pnl=None):
+        filled = D(report["executedQty"])
+        price = D(report.get("avgPrice") or 0)
+        before = abs(D(source.get("before", 0)))
+        entry = D(source.get("entry", 0))
+        opening = action in {"entry", "add", "reentry"}
+        direction = trade.direction if trade else (1 if source["side"] == "BUY" else -1)
+        if not trade and not opening:
+            direction = -direction
+        cfg = Settings().update(trade.settings) if trade else self.settings
+        reason = source.get("reason") or {}
+        if not reason:
+            fallback = {
+                "stop_exit": cfg.stop_roe,
+                "rotation_exit": cfg.rotation_roe,
+            }
+            reason = {"target_roe": fallback[action]} if action in fallback else {}
+        seed = D(trade.seed) if trade else D(0)
+        event = {
+            "action": action, "client_id": source["id"], "order_id": report.get("orderId"),
+            "status": report["status"], "side": source["side"], "direction": direction,
+            "requested_qty": source.get("qty"), "before_qty": before,
+            "filled_qty": filled, "price": price, "remaining_qty": self.position.qty,
+            "gross_pnl": (price - entry) * filled * direction if not opening and price and entry else None,
+            "before_pct": before * entry / LEVERAGE / seed * 100 if seed and before else None,
+            "remaining_pct": self.position.margin / seed * 100 if seed else None,
+            "adds": trade.adds if trade else 0, "retries": trade.retries if trade else 0,
+            "loss_before": loss_before, "recovery_pnl": recovery_pnl,
+            "reason": reason,
+        }
+        audit("order_filled", **event)
+        if action in FILL_ALERTS:
+            self.notify(fill_alert(event))
+
+    def stop_remaining(self, order, report):
+        status = report["status"]
+        if order.filled >= order.qty or status in FINAL:
+            return
+        observation = f"{status}:{order.filled}"
+        if order.observed != observation:
+            order.observed = observation
+            audit("stop_unfilled", client_id=order.id, order_id=report.get("orderId"),
+                  status=status, filled_qty=order.filled, unfilled_qty=order.qty - order.filled)
+
+    def observe_fill(self, order, report):
+        previous = order.filled
+        order.filled = D(report["executedQty"])
+        if order.role == "stop":
+            if order.algo or order.kind == "stop_triggered_limit":
+                self.stop_remaining(order, report)
+        elif report["status"] not in FINAL and order.filled > previous:
+            audit("order_partially_filled", client_id=order.id, order_id=report.get("orderId"),
+                  filled_qty=order.filled, unfilled_qty=order.qty - order.filled,
+                  avg_price=report.get("avgPrice"), status=report["status"])
 
     async def inspect(self, order, *, cancel=False):
         """Resolve one tracked order, including the exchange child of an algo order."""
@@ -209,18 +296,17 @@ class Engine:
             raise ValueError(f"기존 주문 조회 대기: {order.id}")
         order.submitted = True
         if not order.algo:
-            order.filled = D(report["executedQty"])
+            self.observe_fill(order, report)
             return report["status"] in FINAL, report
         child_id = report.get("actualOrderId")
         if child_id and str(child_id) != "0":
             child = await self.exchange.child(child_id)
-            order.filled = D(child["executedQty"])
             if cancel and child["status"] not in FINAL:
                 close = WorkingOrder(child["clientOrderId"], "profit_limit", order.side,
                                      order.qty, order.price, order.role, True)
                 await self.exchange.cancel(close)
                 child = await self.exchange.child(child_id)
-                order.filled = D(child["executedQty"])
+            self.observe_fill(order, child)
             return child["status"] in FINAL, child
         return report["algoStatus"] in {"CANCELED", "EXPIRED", "REJECTED", "FINISHED"}, None
 
@@ -243,9 +329,12 @@ class Engine:
         if order.filled:
             self.position = await self.exchange.position()
         trade = self.trade
+        pnl = None
+        loss_before = D(trade.loss) if trade else D(0)
+        action = "rotation_exit"
         if trade and order.filled and report:
             if order.role == "stop" or order.kind == "recovery":
-                await self.book_recovery_pnl(report, order.entry)
+                pnl = await self.book_recovery_pnl(report, order.entry)
             if order.role == "stop":
                 self.schedule_reentry_if_flat()
             elif order.kind == "recovery":
@@ -253,9 +342,27 @@ class Engine:
             elif order.role == "profit" and self.position.size <= D(trade.base_qty):
                 trade.adds = 0
             trade.known_qty = str(self.position.size)
+        if order.role == "stop":
+            action = "stop_exit"
+        elif order.kind == "recovery":
+            action = "recovery_exit"
+        elif (order.reason.get("rule") == "runner_tp"
+              or (not order.reason and trade and trade.phase == "runner")):
+            action = "exit"
+            if not order.reason:
+                order.reason = {"rule": "runner_tp", "target_roe": self.config.runner_extra_roe}
         if self.orders.get(order.role) is order:
             del self.orders[order.role]
         self.save()
+        if order.filled and report:
+            if action == "stop_exit" and self.position.size:
+                audit("stop_unfilled", client_id=order.id, order_id=report["orderId"],
+                      status=report["status"], remaining_qty=self.position.size)
+            self.record_fill(action, asdict(order), report, trade,
+                             loss_before=loss_before, recovery_pnl=pnl)
+        else:
+            audit("order_closed_unfilled", client_id=order.id, role=order.role, kind=order.kind,
+                  status=report["status"] if report else "ALGO_TERMINAL")
 
     async def book_recovery_pnl(self, report, entry):
         filled = D(report["executedQty"])
@@ -269,6 +376,7 @@ class Engine:
             pnl += D(fill["realizedPnl"]) - commission
         pnl -= filled * entry * self.exchange.taker
         self.trade.loss = str(max(D(0), D(self.trade.loss) - pnl))
+        return pnl
 
     def recovery_keep_qty(self):
         return down(D(self.trade.seed) * self.config.recovery_keep_pct / 100
@@ -285,6 +393,12 @@ class Engine:
         if (not self.position.size and self.mode == "auto" and trade.retries < 3
                 and D(trade.loss) > 0):
             trade.phase = "reenter"
+            audit("reentry_scheduled", attempt=trade.retries + 1, recovery_loss=trade.loss)
+        elif not self.position.size:
+            reason = "retry_limit" if trade.retries >= 3 else (
+                "manual_exit_mode" if self.mode != "auto" else "no_loss_to_recover"
+            )
+            audit("reentry_finished", attempts=trade.retries, reason=reason, recovery_loss=trade.loss)
 
     async def reconcile(self):
         if not self.user_online:
@@ -309,16 +423,28 @@ class Engine:
                 if not await self.cancel_order("profit") or not await self.cancel_order("stop"):
                     return
                 if self.trade.phase != "reenter" or self.mode != "auto":
+                    if D(self.trade.known_qty):
+                        audit("external_position_closed", previous_qty=self.trade.known_qty)
                     self.trade = None
             elif self.position.direction != self.trade.direction:
                 self.mode = "entry_only"
+                audit("external_position_detected", reason="direction_changed",
+                      previous_qty=self.trade.known_qty, new_qty=self.position.qty, mode=self.mode)
                 self.trade = None
             elif self.position.size != D(self.trade.known_qty):
+                previous_qty = D(self.trade.known_qty)
                 if self.position.size > D(self.trade.known_qty):
                     self.mode = "entry_only"
+                    audit("external_position_detected", reason="size_increased",
+                          previous_qty=previous_qty, new_qty=self.position.qty, mode=self.mode)
+                else:
+                    audit("position_size_reconciled", previous_qty=previous_qty,
+                          new_qty=self.position.qty, mode=self.mode)
                 self.trade.known_qty = str(self.position.size)
                 if self.trade.phase == "rotation" and self.position.size <= D(self.trade.base_qty):
                     self.trade.adds = 0
+        if not self.ready and self.user_online:
+            audit("sync_ready", position_qty=self.position.qty, mode=self.mode)
         self.ready = self.user_online
         self.save()
         if self.trade and self.trade.phase == "reenter":
@@ -344,6 +470,8 @@ class Engine:
             if time.time() - pending.get("created", time.time()) > 30:
                 self.position = await self.exchange.position()
                 if self.position.qty == D(pending["before"]):
+                    audit("order_unconfirmed_closed", client_id=pending["id"],
+                          action=pending["kind"], remaining_qty=self.position.qty)
                     self.pending = None
                     if pending["kind"] == "entry":
                         self.trade = None
@@ -358,8 +486,11 @@ class Engine:
         if self.position.qty != expected:
             return False
         kind = pending["kind"]
+        trade = self.trade
+        pnl = None
+        loss_before = D(trade.loss) if trade else D(0)
         if kind in {"recovery_exit", "stop_exit"} and filled:
-            await self.book_recovery_pnl(report, D(pending["entry"]))
+            pnl = await self.book_recovery_pnl(report, D(pending["entry"]))
             if kind == "recovery_exit":
                 self.set_runner_if_sized(report)
             else:
@@ -381,21 +512,36 @@ class Engine:
         if self.trade:
             self.trade.known_qty = str(self.position.size)
         self.save()
+        if filled:
+            if kind == "stop_exit" and self.position.size:
+                audit("stop_unfilled", client_id=pending["id"], order_id=report["orderId"],
+                      status=report["status"], remaining_qty=self.position.qty)
+            self.record_fill(kind, pending, report, trade, loss_before=loss_before, recovery_pnl=pnl)
+        else:
+            audit("order_closed_unfilled", client_id=pending["id"], action=kind,
+                  order_id=report.get("orderId"), status=report["status"])
         return True
 
-    async def market(self, kind, qty, side, reduce, candle=None):
+    async def market(self, kind, qty, side, reduce, candle=None, *, reason=None):
         if not self.can_order:
             return
         if candle is not None:
             self.consumed = max(self.consumed, candle)
         self.pending = {"id": client_id(), "before": str(self.position.qty), "side": side,
                         "kind": kind, "candle": candle, "created": time.time(),
-                        "entry": str(self.position.entry)}
+                        "entry": str(self.position.entry), "qty": str(qty), "reason": reason or {}}
         self.save()
+        oid = self.pending["id"]
+        audit("order_requested", client_id=oid, action=kind, kind="market", qty=qty, side=side,
+              before_qty=self.position.qty, reason=reason)
         try:
-            result = await self.exchange.submit_market(self.pending["id"], side, qty, reduce)
-        except ExchangeError as e:
-            if not e.uncertain:
+            result = await self.exchange.submit_market(oid, side, qty, reduce)
+        except NETWORK as e:
+            rejected = isinstance(e, ExchangeError) and not e.uncertain
+            audit("order_rejected" if rejected else "order_result_pending", client_id=oid,
+                  action=kind, code=getattr(e, "code", None),
+                  reason=str(e) if isinstance(e, ExchangeError) else type(e).__name__)
+            if rejected:
                 self.pending = None
                 if kind in {"entry", "reentry"}:
                     self.trade = None
@@ -403,8 +549,11 @@ class Engine:
             raise
         if await self.resolve_market(result):
             self.signal("sync")
+        else:
+            audit("order_result_pending", client_id=oid, order_id=result.get("orderId"),
+                  action=kind, status=result.get("status"))
 
-    async def working(self, role, kind, price, qty):
+    async def working(self, role, kind, price, qty, *, reason=None):
         previous = self.orders.get(role)
         if previous and (previous.kind, previous.price, previous.qty - previous.filled) == (
                 kind, price, qty):
@@ -415,30 +564,41 @@ class Engine:
             self.signal("sync")
             return
         order = WorkingOrder(client_id(), kind, self.exit_side, qty, price, role,
-                             created=time.time(), entry=self.position.entry)
+                             created=time.time(), entry=self.position.entry,
+                             before=self.position.qty, reason=reason or {})
         self.orders[role] = order
         self.save()
+        audit("order_requested", client_id=order.id, role=role, kind=kind, qty=qty, price=price,
+              side=order.side, before_qty=order.before, reason=reason)
         try:
-            await self.exchange.submit_working(order)
-        except ExchangeError as e:
-            if not e.uncertain:
+            result = await self.exchange.submit_working(order)
+        except NETWORK as e:
+            rejected = isinstance(e, ExchangeError) and not e.uncertain
+            audit("order_rejected" if rejected else "order_result_pending", client_id=order.id,
+                  role=role, kind=kind, code=getattr(e, "code", None),
+                  reason=str(e) if isinstance(e, ExchangeError) else type(e).__name__)
+            if rejected:
                 del self.orders[role]
                 self.save()
                 if e.code == -2021:
                     if kind == "stop_limit":
-                        await self.working(role, "stop_triggered_limit", price, qty)
+                        await self.working(role, "stop_triggered_limit", price, qty, reason=reason)
                         return
                     if kind == "stop_market":
-                        await self.market("stop_exit", qty, self.exit_side, True)
+                        await self.market("stop_exit", qty, self.exit_side, True, reason=reason)
                         return
                     if kind == "recovery" and self.fresh_quote():
                         quote = self.bid if self.position.direction == 1 else self.ask
                         if self.position.direction * (quote - price) >= 0:
-                            await self.market("recovery_exit", qty, self.exit_side, True)
+                            await self.market("recovery_exit", qty, self.exit_side, True, reason=reason)
                             return
             raise
         order.submitted = True
         self.save()
+        result = result or {}
+        audit("order_registered", client_id=order.id, role=role, kind=kind,
+              order_id=result.get("orderId"), algo_id=result.get("algoId"),
+              qty=qty, price=price)
 
     async def plan_orders(self):
         if not self.can_order:
@@ -447,7 +607,8 @@ class Engine:
             await self.cancel_order("profit")
             stop = self.orders.get("stop")
             if stop and self.position.size and stop.qty - stop.filled != self.position.size:
-                await self.working("stop", stop.kind, stop.price, self.position.size)
+                await self.working("stop", stop.kind, stop.price, self.position.size,
+                                   reason=stop.reason)
             return
         pos, trade, cfg = self.position, self.trade, self.config
         cap = D(trade.seed) * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
@@ -459,12 +620,16 @@ class Engine:
             stop = price_at_roe(pos.entry, pos.direction, cfg.stop_roe)
             stop = self.exchange.exit_price(pos.direction, stop)
             if pos.liquidation and pos.direction * (stop - pos.liquidation) <= 0:
+                self.order_skipped("stop", trade.anchor, "trigger_beyond_liquidation",
+                                   trigger_price=stop, liquidation_price=pos.liquidation)
                 raise ValueError("손절 트리거가 청산가 너머야. Binance 앱에서 포지션 확인 필요")
             if stop > 0:
                 previous = self.orders.get("stop")
                 kind = ("stop_triggered_limit" if previous and previous.kind == "stop_triggered_limit"
                         else f"stop_{cfg.stop_kind}")
-                await self.working("stop", kind, stop, pos.size)
+                rule = "recovery_stop" if trade.phase == "recovery" else "protective_stop"
+                await self.working("stop", kind, stop, pos.size,
+                                   reason={"rule": rule, "target_roe": cfg.stop_roe})
         elif not await self.cancel_order("stop"):
             return
         if self.position != pos or self.pending:
@@ -474,11 +639,14 @@ class Engine:
             keep = self.recovery_keep_qty()
             close = down(pos.size - keep, self.exchange.market_step)
             if keep < self.exchange.market_min or close < self.exchange.market_min:
+                self.order_skipped("recovery_exit", trade.anchor, "quantity_below_minimum",
+                                   keep_qty=keep, close_qty=close, minimum_qty=self.exchange.market_min)
                 raise ValueError("멘징 잔량 또는 청산 수량이 최소 주문 수량보다 작아")
             price = recovery_price(pos.entry, pos.direction, close, D(trade.loss),
                                    pos.entry * close * self.exchange.taker,
                                    self.exchange.taker, cfg.slippage_bps)
             kind = "recovery"
+            reason = {"rule": "recover_losses", "target_loss": trade.loss, "keep_qty": keep}
         elif trade.phase == "runner":
             close = pos.size
             anchor = D(trade.runner_anchor)
@@ -489,25 +657,42 @@ class Engine:
                                        self.exchange.taker, cfg.slippage_bps)
                 price = max(price, floor) if pos.direction > 0 else min(price, floor)
             kind = "profit_limit"
+            reason = {"rule": "runner_tp", "target_roe": cfg.runner_extra_roe, "anchor_price": anchor}
         elif pos.size > D(trade.base_qty):
             close = down(pos.size - D(trade.base_qty), self.exchange.step)
             price = price_at_roe(pos.entry, pos.direction, cfg.rotation_roe)
             kind = "profit_limit"
+            reason = {"rule": "rotation_tp", "target_roe": cfg.rotation_roe}
         else:
             await self.cancel_order("profit")
             return
         price = self.exchange.exit_price(pos.direction, price)
         if price <= 0 or close < self.exchange.limit_min:
+            self.order_skipped("profit", trade.anchor, "invalid_price_or_quantity",
+                               price=price, close_qty=close, minimum_qty=self.exchange.limit_min)
             raise ValueError("익절 주문이 거래소 가격 또는 수량 범위를 벗어나")
         if kind == "recovery" and "profit" not in self.orders and self.fresh_quote():
             quote = self.bid if pos.direction == 1 else self.ask
             if pos.direction * (quote - price) >= 0:
-                await self.market("recovery_exit", close, self.exit_side, True)
+                await self.market("recovery_exit", close, self.exit_side, True, reason=reason)
                 return
-        await self.working("profit", kind, price, close)
+        await self.working("profit", kind, price, close, reason=reason)
 
     def fresh_quote(self):
         return self.bid > 0 and self.ask > 0 and time.monotonic() - self.book_at < 3
+
+    def candle_context(self, candle):
+        return {"rule": "volume_signal", "candle_time": candle.start,
+                "candle_direction": candle.signal, "volume": candle.volume,
+                "volume_threshold": self.config.volume, "candle_price": candle.close}
+
+    def opening_qty(self, action, trigger, margin, estimate):
+        try:
+            return self.exchange.opening_quantity(margin, estimate)
+        except ValueError as exc:
+            self.order_skipped(action, trigger, "exchange_quantity_filter",
+                               margin=margin, estimate=estimate, detail=str(exc))
+            raise
 
     async def handle_candle(self, candle, event_at):
         self.candles[candle.start] = candle
@@ -521,7 +706,10 @@ class Engine:
             return
         if candle.start > self.alerted:
             self.alerted = candle.start
+            audit("volume_signal", **self.candle_context(candle))
             self.notify(volume_alert(candle, cfg.volume))
+        if not self.can_order and candle.start > self.consumed:
+            self.order_skipped("signal", candle.start, "order_pending" if self.pending else "sync_wait")
         if not self.can_order or candle.start <= self.consumed:
             return
         if not self.trade and not self.position.size and not self.orders:
@@ -535,14 +723,19 @@ class Engine:
         seed, available = await self.exchange.balance()
         margin = seed * self.settings.entry_pct / 100
         if margin <= 0 or margin > available:
+            self.order_skipped("entry", candle.start, "insufficient_margin",
+                               required=margin, available=available)
             return
         direction = -candle.signal
         estimate = self.ask if self.fresh_quote() else candle.close
-        qty = self.exchange.opening_quantity(margin, estimate)
+        qty = self.opening_qty("entry", candle.start, margin, estimate)
         if qty * estimate > self.exchange.max_notional:
+            self.order_skipped("entry", candle.start, "max_notional",
+                               requested=qty * estimate, maximum=self.exchange.max_notional)
             raise ValueError("100배 허용 명목가 한도 초과")
         self.trade = Trade(self.settings.dump(), str(seed), direction, candle.start)
-        await self.market("entry", qty, "BUY" if direction == 1 else "SELL", False, candle.start)
+        await self.market("entry", qty, "BUY" if direction == 1 else "SELL", False, candle.start,
+                          reason=self.candle_context(candle))
 
     async def add(self, candle):
         seed, cfg, pos = D(self.trade.seed), self.config, self.position
@@ -551,16 +744,26 @@ class Engine:
         if margin <= 0 or "stop" in self.orders:
             return
         estimate = self.ask if self.fresh_quote() else candle.close
-        qty = self.exchange.opening_quantity(margin, estimate)
+        qty = self.opening_qty("add", candle.start, margin, estimate)
         _, available = await self.exchange.balance()
-        if margin > available or (pos.size + qty) * estimate > self.exchange.max_notional:
+        if margin > available:
+            self.order_skipped("add", candle.start, "insufficient_margin",
+                               required=margin, available=available)
+            return
+        if (pos.size + qty) * estimate > self.exchange.max_notional:
+            self.order_skipped("add", candle.start, "max_notional",
+                               requested=(pos.size + qty) * estimate, maximum=self.exchange.max_notional)
             return
         if not await self.cancel_order("profit"):
+            self.order_skipped("add", candle.start, "profit_cancel_pending")
             return
         if pos != self.position:
+            self.order_skipped("add", candle.start, "position_changed_during_cancel",
+                               before_qty=pos.qty, remaining_qty=self.position.qty)
             self.signal("sync")
             return
-        await self.market("add", qty, "BUY" if pos.direction == 1 else "SELL", False, candle.start)
+        await self.market("add", qty, "BUY" if pos.direction == 1 else "SELL", False, candle.start,
+                          reason=self.candle_context(candle))
 
     async def check_exit(self):
         pos = self.position
@@ -571,10 +774,13 @@ class Engine:
         gap = unfavorable_gap(self.candles.values(), self.trade.anchor, pos, self.config.gap_pct)
         threshold = self.config.rotation_roe if gap else self.config.first_roe
         quote = self.bid if pos.direction == 1 else self.ask
-        if roe_at(pos.entry, pos.direction, quote) > threshold:
+        observed = roe_at(pos.entry, pos.direction, quote)
+        if observed > threshold:
             if await self.cancel_order("profit") and await self.cancel_order("stop"):
                 if self.position == pos:
-                    await self.market("exit", pos.size, self.exit_side, True)
+                    reason = {"rule": "five_bar_tp" if gap else "first_tp", "target_roe": threshold,
+                              "observed_roe": observed, "quote": quote, "gap_pct": self.config.gap_pct}
+                    await self.market("exit", pos.size, self.exit_side, True, reason=reason)
 
     async def reenter(self):
         trade = self.trade
@@ -584,11 +790,18 @@ class Engine:
             return
         margin = D(trade.recovery_budget)
         _, available = await self.exchange.balance()
+        trigger = (trade.anchor, trade.retries + 1)
         if margin > available:
+            self.order_skipped("reentry", trigger, "insufficient_margin",
+                               required=margin, available=available)
             raise ValueError("재진입 증거금 부족")
         estimate = self.ask
-        qty = self.exchange.opening_quantity(margin, estimate)
+        qty = self.opening_qty("reentry", trigger, margin, estimate)
         if qty * estimate > self.exchange.max_notional:
+            self.order_skipped("reentry", trigger, "max_notional",
+                               requested=qty * estimate, maximum=self.exchange.max_notional)
             raise ValueError("재진입이 100배 허용 명목가 한도를 넘어")
         minute = ((int(time.time() * 1000) + self.exchange.clock_offset) // 60000) * 60000
-        await self.market("reentry", qty, "BUY" if trade.direction == 1 else "SELL", False, minute)
+        await self.market("reentry", qty, "BUY" if trade.direction == 1 else "SELL", False, minute,
+                          reason={"rule": "after_stop", "attempt": trade.retries + 1,
+                                  "recovery_loss": trade.loss})
