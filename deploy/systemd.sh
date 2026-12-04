@@ -5,6 +5,7 @@ umask 077
 root=$1
 release=$2
 target=$3
+operation=$4
 account=$(id -un)
 service=scalping.service
 unit_path=/etc/systemd/system/$service
@@ -15,6 +16,7 @@ expected_path='^/[a-zA-Z0-9_./-]+$'
 
 [[ "$account" =~ $expected_user && "$root" =~ $expected_path && "$release" =~ $expected_path ]]
 [[ "$target" == testnet || "$target" == live ]]
+[[ "$operation" == prepare || "$operation" == start ]]
 test -s "$root/.env"
 chmod 600 "$root/.env"
 install -d -m 700 "$root/data"
@@ -49,6 +51,11 @@ fi
 sudo -n systemd-run --quiet --wait --pipe --collect --uid="$account" \
     --property="WorkingDirectory=$release" --property="EnvironmentFile=$root/.env" \
     "$release/.venv/bin/python" -m scalper --check-env "$target"
+
+if [[ "$operation" == prepare ]]; then
+    echo "Release staged and credentials verified for $target. Service start remains pending."
+    exit 0
+fi
 
 cat > "$unit_candidate" <<UNIT
 $marker

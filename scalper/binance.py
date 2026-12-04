@@ -71,9 +71,16 @@ class Binance:
             self.req("GET", "/fapi/v1/commissionRate", signed=True, symbol=SYMBOL),
         )
         config = next((row for row in configs if row["symbol"] == SYMBOL), None)
-        if (mode["dualSidePosition"] or not config
-                or config["marginType"] != "CROSSED" or D(config["leverage"]) != LEVERAGE):
-            raise ValueError("Binance BTCUSDT 설정을 원웨이 / 크로스 / 100배로 맞춰야 해")
+        if not config:
+            raise ValueError("Binance BTCUSDT 계좌 설정을 조회할 수 없어")
+        position_mode = "헤지" if mode["dualSidePosition"] else "원웨이"
+        margin_type = config["marginType"]
+        leverage = D(config["leverage"])
+        if mode["dualSidePosition"] or margin_type != "CROSSED" or leverage != LEVERAGE:
+            raise ValueError(
+                "Binance BTCUSDT는 원웨이 / 크로스 / 100배가 필요해. "
+                f"현재 설정: {position_mode} / {margin_type} / {leverage}배"
+            )
         filters = {item["filterType"]: item
                    for symbol in info["symbols"] if symbol["symbol"] == SYMBOL
                    for item in symbol["filters"]}

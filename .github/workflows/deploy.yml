@@ -10,6 +10,14 @@ on:
         options:
           - testnet
           - live
+      operation:
+        description: Validate credentials and stage the release, or start the service
+        required: true
+        type: choice
+        default: start
+        options:
+          - prepare
+          - start
 permissions:
   contents: read
 concurrency:
@@ -24,6 +32,7 @@ jobs:
         shell: bash
         env:
           TARGET_BINANCE_ENV: ${{ inputs.binance_env }}
+          DEPLOY_OPERATION: ${{ inputs.operation }}
           RELEASE_REVISION: ${{ github.sha }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -35,6 +44,7 @@ jobs:
           : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
           : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
           [[ "$TARGET_BINANCE_ENV" == testnet || "$TARGET_BINANCE_ENV" == live ]]
+          [[ "$DEPLOY_OPERATION" == prepare || "$DEPLOY_OPERATION" == start ]]
           [[ "$RELEASE_REVISION" =~ ^[a-f0-9]{40}$ ]]
           [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
           ssh_dir=$(mktemp -d)
@@ -64,12 +74,12 @@ jobs:
           git archive HEAD | ssh -T -i "$ssh_dir/key" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
-            "TARGET_BINANCE_ENV=$TARGET_BINANCE_ENV RELEASE_REVISION=$RELEASE_REVISION "'
+            "TARGET_BINANCE_ENV=$TARGET_BINANCE_ENV RELEASE_REVISION=$RELEASE_REVISION DEPLOY_OPERATION=$DEPLOY_OPERATION "'
             set -eu
             root="$HOME/scalping"
             test -s "$root/.env"
             install -d -m 700 "$root/releases"
             release=$(mktemp -d "$root/releases/$RELEASE_REVISION.XXXXXX")
             tar -xf - -C "$release"
-            bash "$release/deploy/systemd.sh" "$root" "$release" "$TARGET_BINANCE_ENV"
+            bash "$release/deploy/systemd.sh" "$root" "$release" "$TARGET_BINANCE_ENV" "$DEPLOY_OPERATION"
           '

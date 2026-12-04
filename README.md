@@ -30,6 +30,7 @@ systemd와 비대화식 sudo 권한이 있는 EC2 계정으로 Actions의 **Depl
 EC2**를 수동 실행한다. 입력값은 `testnet`이 기본이며 EC2의 `BINANCE_ENV`와
 같아야 한다. Python 3.12 가상환경이 없으면 uv로 해당 프로젝트의 런타임을 준비한다.
 거래소 계정 설정과 Telegram 토큰을 확인한 뒤 `scalping.service`를 시작한다.
+`operation=prepare`로 실행하면 릴리스 준비와 인증 확인까지만 수행한다.
 환경변수는 `~/scalping/.env`, 거래 상태는 `~/scalping/data`에 둔다.
 `systemctl status scalping.service`로 상태를 보고
 `sudo journalctl -u scalping.service -f`로 로그를 본다.
