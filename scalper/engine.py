@@ -93,6 +93,8 @@ class Engine:
         self.candle_online = False
         self.bid = self.ask = D(0)
         self.book_at = 0.0
+        self.book_minute = -1
+        self.loss_add_attempt = -1
         self.alerted = -1
         self.last_skip = {}
         self.queue = asyncio.Queue()
@@ -152,8 +154,10 @@ class Engine:
         if event.get("e") == "bookTicker":
             self.bid, self.ask = D(event["b"]), D(event["a"])
             self.book_at = time.monotonic()
+            event_at = event.get("E") or (int(time.time() * 1000) + self.exchange.clock_offset)
+            self.book_minute = event_at // 60_000 * 60_000
             if self.trade and self.position.size:
-                self.signal("check_exit")
+                self.signal("check_position")
             elif self.trade and self.trade.phase == "reenter":
                 self.signal("reenter")
 
@@ -186,8 +190,8 @@ class Engine:
                     await self.reconcile()
                 elif action == "candle":
                     await self.handle_candle(*data)
-                elif action == "check_exit":
-                    await self.check_exit()
+                elif action == "check_position":
+                    await self.check_position()
                 elif action == "reenter":
                     await self.reenter()
                 elif action == "command":
@@ -739,6 +743,12 @@ class Engine:
     def fresh_quote(self):
         return self.bid > 0 and self.ask > 0 and time.monotonic() - self.book_at < 3
 
+    def can_add(self, candle_start):
+        trade = self.trade
+        return (self.can_order and self.mode == "auto" and trade and self.position.size
+                and trade.phase in {"rotation", "runner"} and trade.adds < 4
+                and candle_start > self.consumed and "stop" not in self.orders)
+
     def candle_context(self, candle):
         return {"rule": "volume_signal", "candle_time": candle.start,
                 "candle_direction": candle.signal, "volume": candle.volume,
@@ -776,11 +786,9 @@ class Engine:
             return
         if not self.trade and not self.position.size and not self.orders:
             await self.enter(candle)
-        elif (self.mode == "auto" and self.trade and self.position.size
-              and self.trade.phase in {"rotation", "runner"} and self.trade.adds < 4
-              and self.position.direction == -candle.signal):
+        elif self.can_add(candle.start) and self.position.direction == -candle.signal:
             if not (self.trade.phase == "rotation" and self.range_gap() and await self.check_exit()):
-                await self.add(candle)
+                await self.add(candle.start, candle.close, reason=self.candle_context(candle))
 
     async def enter(self, candle):
         seed, available = await self.exchange.balance()
@@ -800,33 +808,51 @@ class Engine:
         await self.market("entry", qty, "BUY" if direction == 1 else "SELL", False, candle.start,
                           reason=self.candle_context(candle))
 
-    async def add(self, candle):
+    async def add(self, candle_start, reference_price, *, reason):
         seed, cfg, pos = D(self.trade.seed), self.config, self.position
         cap = seed * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
         margin = min(pos.margin, cap - pos.margin)
         if margin <= 0 or "stop" in self.orders:
             return
-        estimate = self.ask if self.fresh_quote() else candle.close
-        qty = self.opening_qty("add", candle.start, margin, estimate)
+        estimate = self.ask if self.fresh_quote() else reference_price
+        qty = self.opening_qty("add", candle_start, margin, estimate)
         _, available = await self.exchange.balance()
         if margin > available:
-            self.order_skipped("add", candle.start, "insufficient_margin",
+            self.order_skipped("add", candle_start, "insufficient_margin",
                                required=margin, available=available)
             return
         if (pos.size + qty) * estimate > self.exchange.max_notional:
-            self.order_skipped("add", candle.start, "max_notional",
+            self.order_skipped("add", candle_start, "max_notional",
                                requested=(pos.size + qty) * estimate, maximum=self.exchange.max_notional)
             return
         if not await self.cancel_order("profit"):
-            self.order_skipped("add", candle.start, "profit_cancel_pending")
+            self.order_skipped("add", candle_start, "profit_cancel_pending")
             return
         if pos != self.position:
-            self.order_skipped("add", candle.start, "position_changed_during_cancel",
+            self.order_skipped("add", candle_start, "position_changed_during_cancel",
                                before_qty=pos.qty, remaining_qty=self.position.qty)
             self.signal("sync")
             return
-        await self.market("add", qty, "BUY" if pos.direction == 1 else "SELL", False, candle.start,
-                          reason=self.candle_context(candle))
+        await self.market("add", qty, "BUY" if pos.direction == 1 else "SELL", False, candle_start,
+                          reason=reason)
+
+    async def check_position(self):
+        if await self.check_exit():
+            return
+        minute = self.book_minute
+        if (minute <= self.loss_add_attempt or not self.fresh_quote()
+                or not self.can_add(minute)):
+            return
+        pos = self.position
+        quote = self.bid if pos.direction == 1 else self.ask
+        observed = roe_at(pos.entry, pos.direction, quote)
+        threshold = self.config.add_loss_roe
+        if observed <= threshold:
+            self.loss_add_attempt = minute
+            reason = {"rule": "loss_roe", "target_roe": threshold, "observed_roe": observed,
+                      "quote": quote, "candle_time": minute}
+            audit("loss_roe_add_signal", **reason)
+            await self.add(minute, quote, reason=reason)
 
     async def check_exit(self):
         pos = self.position

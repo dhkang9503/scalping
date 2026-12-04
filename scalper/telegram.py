@@ -25,6 +25,7 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 
 📊 <b>진입과 비중</b>
 <code>/set volume 2000</code> — 1분봉 거래량 기준 2,000 BTC
+<code>/set add_loss_roe -90</code> — 보유 중 손실 ROE −90% 이하에서 물타기
 <code>/set entry_pct 0.6</code> — 첫 진입 증거금 0.6%
 <code>/set weights 0.6 8 1</code> — 첫 비중 0.6%, 최대 8%, 멘징 후 잔량 1%를 한 번에 변경
 <code>/set max_margin_pct 8</code> — 최대 비중 8%
@@ -62,7 +63,10 @@ def fill_alert(event):
     if action == "add":
         title = f"➕ 물타기 {event['adds']}/4회 체결"
         detail = "📊 반대 방향 1분봉 거래량 조건 충족"
-        if "volume" in reason:
+        if reason.get("rule") == "loss_roe":
+            observed = f"{D(reason['observed_roe']):.1f}".replace("-", "−")
+            detail = f"📉 손실 ROE {observed}% · 물타기 기준 {roe}%"
+        elif "volume" in reason:
             candle = "양봉" if reason["candle_direction"] > 0 else "음봉"
             detail = (f"📊 1분봉 {candle} · {D(reason['volume']):,.0f} BTC / "
                       f"기준 {D(reason['volume_threshold']):,.0f} BTC")
@@ -128,6 +132,7 @@ def settings_message(active, saved, *, mode, ready):
         f"{status} · {mode_label}\n\n"
         "📊 <b>진입과 비중</b>\n"
         f"거래량 기준 {display('volume', ' BTC')} · 1분봉\n"
+        f"손실 물타기 {display('add_loss_roe', '%', signed=True)} ROE 이하\n"
         f"첫 진입 <b>{display('entry_pct', '%')}</b> · 최대 <b>{display('max_margin_pct', '%')}</b>\n\n"
         "🎯 <b>익절과 손절</b>\n"
         f"첫 비중 {display('first_roe', '%', signed=True)} ROE · "

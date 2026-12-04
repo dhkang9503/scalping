@@ -19,6 +19,7 @@ class Settings:
     rotation_roe: Decimal = D("10")
     gap_pct: Decimal = D("0.4")
     runner_extra_roe: Decimal = D("10")
+    add_loss_roe: Decimal = D("-90")
     stop_roe: Decimal = D("-100")
     slippage_bps: Decimal = D("2")
     stop_kind: str = "limit"
@@ -49,9 +50,10 @@ class Settings:
                updated.runner_extra_roe) <= 0:
             raise ValueError("거래량과 익절 기준은 양수여야 해")
         if not (0 <= updated.gap_pct < 100
+                and -1000 <= updated.add_loss_roe < 0
                 and -1000 <= updated.stop_roe < 0
                 and 0 <= updated.slippage_bps < 1000):
-            raise ValueError("괴리율·손절 ROE·슬리피지 범위를 확인해")
+            raise ValueError("괴리율·물타기 및 손절 ROE·슬리피지 범위를 확인해")
         return updated
 
     def dump(self):
