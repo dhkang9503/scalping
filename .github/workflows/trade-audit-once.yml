@@ -1,0 +1,188 @@
+name: Audit BTCUSDT signals and fills
+on:
+  push:
+    branches: [ops/trade-audit-20261205-1900]
+permissions:
+  contents: read
+concurrency:
+  group: scalping-ec2
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.event.before == '4daedf6e3b34b9e41976af9518998cba0e29cf3a' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read exchange history and service journal
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'bash -se' <<'REMOTE_AUDIT'
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVFVENDQW5tZ0F3SUJBZ0lVYThxSXFjdWdFeTBCTHZDeFRLY3dGejNDci84d0RRWUpLb1pJaHZjTkFRRUwKQlFBd0dERVdNQlFHQTFVRUF3d05jMk5oYkhCbGNpMWhkV1JwZERBZUZ3MHlOakV5TURVeE1UQTNNRFJhRncweQpOakV5TURjeE1UQTNNRFJhTUJneEZqQVVCZ05WQkFNTURYTmpZV3h3WlhJdFlYVmthWFF3Z2dHaU1BMEdDU3FHClNJYjNEUUVCQVFVQUE0SUJqd0F3Z2dHS0FvSUJnUUN5OGpkaFJKckQ5Qm95STFjME10ek5aV3k5NGk5NXFtYUwKalU2M3NyUHY2QnBtaWFtRFVBY3F6Y3ptMHZoYWNRTU5JaTFMOUxvM1ZUUy9ML1ZYVU9OSkVkUFZBalBXWVZUOAorem0xMERqQ3BZRzBQTHZoNlp5UUtKaDZSMHlGd2h0ZzRFVFkwUldVK1B6eWZHVjBzTTkyYkNJamVQQVdub2dXCmw3Q3krUExwOWNpYzQvaXQxZXhYOTBkZ3RJOTlUMzVkTzhVS2N0ZEg4SGVtbTRjN3hJSk1vT1VrZkt2NEZpSkoKVmdBOW1HTkhPaTJpTzVLN21EOXRxZjU0dHJUVDFUcXlOZ0tZeERkNk5TN0hib0s5cGo5MkdzaUFFTDllaVRoUwpPdG5xYk9RVXBoLzRVaHZDT0NXdVFkNnRIOExPZCs3U21reG5BZlJtMlcrRTVPQlU0R256dTVJL3FTU09hOVdkCkNEQm1weUk5NUZybGJ5bHNFVjIxWEMvSzY1SE14eEhYbzNaRE9RMVlZUkkzNmlyV0FXS1VwVm1RR09WTzR0NTYKU0VJOVJqR3NDZVBYcGdjbjk2OTlqRSs5czFqdXJaWG9xTnFxQ0FSZXBIZ2FZa1d1TFppd1JXY2NFTHRMVUpCZwpINVRNdFJKMkhxRUR3UzFQV3FWK0VKcU8zRUNBRXY4Q0F3RUFBYU5UTUZFd0hRWURWUjBPQkJZRUZKRmpMV2YxCjVVenlSenBaQ0d4UzlESnBxbk9VTUI4R0ExVWRJd1FZTUJhQUZKRmpMV2YxNVV6eVJ6cFpDR3hTOURKcHFuT1UKTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3RFFZSktvWklodmNOQVFFTEJRQURnZ0dCQUg4RVd1WG92YzViQVQ5dwpSMno1b3VRRTFPZzZ1cGU4MnA1aHdqVGZyMVp5QnkvMGxjNWVLWFRGT0ExSWZhTE9uUGRaVEhXd0ZyaXFwZXJsCmtPeno0UTNENTRlbTBLT1pGNkx1UUFoMHo5bEZFUmZ5ZTY1SHBXdUoyTWdBQ1M5eXhsS3p3SjhGOXJ4dFIvRFgKSUJjV1lBMlNYcGt2cGkxMnZhRGhYVU1pVVovS0NCeDkrRFBjS2ZPVkdkaGxmYlpZMHdZcE1WTXIyODI3TFZVbwpDWThjejdqN1h1NHp6cDVoSitHSmc5MS9OZHhOQmNKWlB2LzUvdzRIeWY2eXZBeWszbi9CZEtwMEN6Q2huRFJPCmtlclRhZDFMOTF5SUZCK2dkaDZ0VGdDQVdqRXl0YWNpMXFtOUY1OHFpbmtZRXZEY0pjL1B6Ym9Ld1YwMDM5VFoKZDl6WnhEMSs4MURnZERqbUk2QXgzT2htaXRHMDUrcW5qSGdjdjAxT3pGd243eHhPL3BSNHl5MWxoRytFT0d2SAprRUNWWDF1SVYyNFh2N3BaVlRKN1plSEFhWVR3SUJ5bE5lc2pLbG81UnZQS0xKZ1FpeWYvQSt1WHVkQmJSNnQwCmxDbjgyRHdXbXZvcU9ZRXozQ2p1N080S1lzSVlRaHU2MWlWZ1Z2RUo4UTZFdW1OWmRRPT0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=' | base64 -d > "$scratch/cert.pem"
+          cat > "$scratch/collect.py" <<'PYTHON'
+          import asyncio
+          import json
+          import os
+          import sqlite3
+          from contextlib import closing
+          from pathlib import Path
+          
+          import aiohttp
+          
+          from scalper.bitget import Bitget, MARKET, MIX
+          from scalper.exchange import ExchangeError
+          from scalper.settings import Environment
+          
+          START_MS = 1796463000000
+          CUTOFF_MS = int(os.environ["AUDIT_END_MS"])
+          PAGE_SIZE = 100
+          
+          async def history(exchange, endpoint, row_keys, **query):
+              rows = []
+              cursor = None
+              for _ in range(10):
+                  page = await exchange.req("GET", MIX + "/order/" + endpoint, **MARKET,
+                                            startTime=str(START_MS), endTime=str(CUTOFF_MS),
+                                            limit=str(PAGE_SIZE), **query,
+                                            **({"idLessThan": cursor} if cursor else {}))
+                  if not page:
+                      return {"rows": rows, "complete": True}
+                  choices = [page[key] for key in row_keys if key in page]
+                  if not choices:
+                      return {"rows": rows, "complete": False, "unexpected_keys": list(page)}
+                  batch = choices[0] or []
+                  rows.extend(batch)
+                  if len(batch) < PAGE_SIZE:
+                      return {"rows": rows, "complete": True}
+                  new_cursor = page.get("endId")
+                  if not new_cursor or new_cursor == cursor:
+                      break
+                  cursor = new_cursor
+              return {"rows": rows, "complete": False}
+          
+          async def binance_bars(session):
+              async with session.get("https://fapi.binance.com/fapi/v1/klines", params={
+                  "symbol": "BTCUSDT", "interval": "1m", "startTime": START_MS,
+                  "endTime": CUTOFF_MS, "limit": 500,
+              }) as response:
+                  response.raise_for_status()
+                  rows = await response.json()
+                  if not isinstance(rows, list):
+                      raise ValueError("Unexpected Binance kline response")
+                  return [row[:7] for row in rows]
+          
+          async def current_position(exchange):
+              position = await exchange.position()
+              return {"qty": str(position.qty), "entry": str(position.entry)}
+          
+          def engine_state():
+              path = Path(os.environ["STATE_DB"])
+              with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                  row = db.execute("SELECT value FROM state WHERE key='engine'").fetchone()
+              data = json.loads(row[0]) if row else {}
+              return {key: data[key] for key in ("mode", "trade", "orders", "pending", "settings") if key in data}
+          
+          async def main():
+              env = Environment.read()
+              if env.mode != "live":
+                  raise RuntimeError("Expected live Bitget environment")
+              timeout = aiohttp.ClientTimeout(total=10, connect=4)
+              snapshot = {"start_ms": START_MS, "cutoff_ms": CUTOFF_MS, "timezone": "Asia/Seoul"}
+              async with aiohttp.ClientSession(timeout=timeout) as session:
+                  exchange = Bitget(session, env)
+                  await exchange.sync_clock()
+                  queries = {
+                      "fills": history(exchange, "fills", ("fillList",)),
+                      "orders": history(exchange, "orders-history", ("entrustedList", "orderList")),
+                      "plans": history(exchange, "orders-plan-history", ("entrustedList",), planType="profit_loss"),
+                      "pending_orders": exchange.req("GET", MIX + "/order/orders-pending", **MARKET),
+                      "pending_plans": exchange.req("GET", MIX + "/order/orders-plan-pending", **MARKET,
+                                                    planType="profit_loss"),
+                      "position": current_position(exchange),
+                      "binance_bars": binance_bars(session),
+                  }
+                  results = await asyncio.gather(*queries.values(), return_exceptions=True)
+              for key, result in zip(queries, results):
+                  if isinstance(result, Exception):
+                      snapshot[key] = {"error": type(result).__name__, "code": getattr(result, "code", None),
+                                       "detail": str(result)}
+                  else:
+                      snapshot[key] = result
+              try:
+                  snapshot["engine_state"] = engine_state()
+              except (OSError, ValueError, sqlite3.Error) as exc:
+                  snapshot["engine_state"] = {"error": type(exc).__name__}
+              print(json.dumps(snapshot, separators=(",", ":")))
+          
+          asyncio.run(main())
+          PYTHON
+          snapshot_epoch=$(date +%s.%6N)
+          audit_end_ms=$(printf '%s' "$snapshot_epoch" | tr -d . | cut -c1-13)
+          service=scalping.service
+          root="$HOME/scalping"
+          release=$(sudo -n systemctl show "$service" --property=WorkingDirectory --value)
+          case "$release" in
+            "$root"/releases/*) ;;
+            *) echo "Service release directory is unavailable" >&2; exit 1 ;;
+          esac
+          test -x "$release/.venv/bin/python"
+          set +e
+          sudo -n systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
+            --property="WorkingDirectory=$release" --property="EnvironmentFile=$root/.env" \
+            --setenv="STATE_DB=$root/data/state-bitget-live.sqlite3" --setenv="AUDIT_END_MS=$audit_end_ms" \
+            "$release/.venv/bin/python" -c "$(cat "$scratch/collect.py")" \
+            > "$scratch/exchange.json" 2> "$scratch/exchange.stderr"
+          get_status=$?
+          sudo -n journalctl -u "$service" --since="2026-12-05 09:30:00 UTC" --until="@$snapshot_epoch" \
+            --no-pager -q --output=json --output-fields=__REALTIME_TIMESTAMP,PRIORITY,MESSAGE,_PID \
+            > "$scratch/journal.jsonl" 2> "$scratch/journal.stderr"
+          journal_status=$?
+          set -e
+          printf "Exchange snapshot command status=%s; service journal status=%s\n" "$get_status" "$journal_status"
+          printf 'SCALPER_AUDIT_BEGIN\n'
+          tar -C "$scratch" -czf - exchange.json exchange.stderr journal.jsonl journal.stderr | \
+            openssl cms -encrypt -binary -aes-256-cbc -outform DER "$scratch/cert.pem" | base64 -w 96
+          printf '\nSCALPER_AUDIT_END\n'
+          test "$journal_status" -eq 0
+          test "$get_status" -eq 0
+          REMOTE_AUDIT
