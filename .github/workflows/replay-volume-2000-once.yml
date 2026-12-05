@@ -1,0 +1,131 @@
+name: Read public data for the 2000 BTC replay
+on:
+  push:
+    branches: [ops/replay-volume-2000-20261205]
+permissions:
+  contents: read
+jobs:
+  market:
+    if: github.event.before == '4daedf6e3b34b9e41976af9518998cba0e29cf3a' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read Bitget trading and mark-price history
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'python3 -' <<'PUBLIC_REPLAY'
+          import base64
+          import gzip
+          import json
+          import time
+          from collections import defaultdict
+          from datetime import datetime, timedelta, timezone
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          
+          local=timezone(timedelta(hours=9))
+          def ms(minute, second=0):
+              return int(datetime(2026,12,5,19,minute,second,tzinfo=local).timestamp()*1000)
+          
+          market = {"symbol":"BTCUSDT", "productType":"USDT-FUTURES"}
+          url = "https://api.bitget.com/api/v2/mix/market/"
+          last_req = 0
+          def get(path, params):
+              global last_req
+              for retry in range(3):
+                  time.sleep(max(0,.15-(time.monotonic()-last_req)))
+                  last_req = time.monotonic()
+                  try:
+                      req=Request(url+path+"?"+urlencode(market|params),headers={"User-Agent":"Public-market-replay/1.0"})
+                      with urlopen(req,timeout=8) as response:
+                          obj=json.load(response)
+                      if obj["code"]!="00000":
+                          raise ValueError(obj["code"]+" "+obj.get("msg",""))
+                      return obj["data"]
+                  except Exception:
+                      if retry==2:
+                          raise
+                      time.sleep(0.4+retry)
+          
+          def history(path):
+              return get(path,{"granularity":"1m","startTime":ms(28),"endTime":ms(39),"limit":15})
+          
+          def minute_trades(minute):
+              lower,upper=ms(minute),ms(minute+1)-1
+              args={"startTime":lower,"endTime":upper,"limit":1000}
+              trades={}
+              complete=False
+              for i in range(65):
+                  page=get("fills-history",args)
+                  for x in page:
+                      if lower<=int(x["ts"])<=upper:
+                          trades[x["tradeId"]]=x
+                  if len(page)<1000:
+                      complete=True
+                      break
+                  last=str(min(int(x["tradeId"]) for x in page))
+                  if last==args.get("idLessThan"):
+                      break
+                  args["idLessThan"]=last
+              ordered=sorted(trades.values(),key=lambda x:(int(x["ts"]),int(x["tradeId"])))
+              grouped=defaultdict(list)
+              for x in ordered:
+                  grouped[int(x["ts"])//250*250].append(float(x["price"]))
+              return {"complete":complete,"count":len(ordered), "pages":i+1,
+                      "bounds":[int(ordered[0]["ts"]),int(ordered[-1]["ts"])] if ordered else [],
+                      "bins":[[k,v[0],max(v),min(v),v[-1],len(v)] for k,v in grouped.items()]}
+          
+          out={}
+          for key,path in (("mark","history-mark-candles"),("market","history-candles")):
+              try:
+                  out[key]=history(path)
+              except Exception as exc:
+                  out[key]={"error":str(exc)}
+          for m in range(29,34):
+              try:
+                  out[str(m)]=minute_trades(m)
+              except Exception as exc:
+                  out[str(m)]={"error":str(exc)}
+          data=base64.b64encode(gzip.compress(json.dumps(out,separators=(",",":")).encode())).decode()
+          print("PUBLIC_REPLAY_BEGIN")
+          for i in range(0,len(data),120):
+              print(data[i:i+120])
+          print("PUBLIC_REPLAY_END")
+          PUBLIC_REPLAY
