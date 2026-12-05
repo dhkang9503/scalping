@@ -58,6 +58,30 @@ class BitgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bitget.req.call_args.kwargs["triggerType"], "fill_price")
         self.assertEqual(self.bitget.req.call_args.kwargs["executePrice"], "0")
 
+    async def test_cancel_uses_native_plan_type_for_working_order(self):
+        for kind, role, plan_type in (("stop_limit", "stop", "loss_plan"),
+                                      ("stop_market", "stop", "loss_plan"),
+                                      ("recovery", "profit", "profit_plan")):
+            with self.subTest(kind=kind):
+                reply = {"successList": [{"clientOid": "sc_plan"}], "failureList": []}
+                self.bitget.req = AsyncMock(return_value=reply)
+                order = WorkingOrder("sc_plan", kind, "SELL", D(".002"), D("43100"), role)
+                self.assertEqual(await self.bitget.cancel(order), reply)
+                self.bitget.req.assert_awaited_once_with(
+                    "POST", MIX + "/order/cancel-plan-order", **ACCOUNT,
+                    planType=plan_type, orderIdList=[{"clientOid": "sc_plan"}],
+                )
+
+    async def test_cancel_plan_reports_order_level_failure(self):
+        self.bitget.req = AsyncMock(return_value={
+            "successList": [],
+            "failureList": [{"clientOid": "sc_stop", "errorMsg": "order cannot be cancelled"}],
+        })
+        stop = WorkingOrder("sc_stop", "stop_limit", "SELL", D(".002"), D("42000"), "stop")
+        with self.assertLogs("scalper.bitget", "WARNING") as logs:
+            self.assertIsNone(await self.bitget.cancel(stop))
+        self.assertIn("order cannot be cancelled", logs.output[0])
+
     async def test_triggered_stop_requires_child_status_and_child_cancel_by_exchange_id(self):
         self.bitget.req = AsyncMock(side_effect=[
             {"entrustedList": []},

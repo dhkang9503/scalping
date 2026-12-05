@@ -278,13 +278,21 @@ class Bitget:
     async def cancel(self, order):
         if not order.algo:
             return await self.cancel_regular(clientOid=order.id)
+        plan_type = "profit_plan" if order.kind == "recovery" else "loss_plan"
         try:
-            return await self.req("POST", MIX + "/order/cancel-plan-order", **ACCOUNT,
-                                  planType="profit_loss", orderIdList=[{"clientOid": order.id}])
+            result = await self.req("POST", MIX + "/order/cancel-plan-order", **ACCOUNT,
+                                    planType=plan_type, orderIdList=[{"clientOid": order.id}])
         except ExchangeError as exc:
             if exc.code in ORDER_NOT_FOUND or exc.code == "43026":
                 return None
             raise
+        failures = (result or {}).get("failureList") or []
+        if failures:
+            failure = failures[0]
+            log.warning("Bitget %s cancellation failed for %s: %s", plan_type, order.id,
+                        failure.get("errorMsg") or failure.get("errorCode") or "unknown reason")
+            return None
+        return result
 
     async def cancel_child(self, order_id):
         return await self.cancel_regular(orderId=order_id)
