@@ -1,0 +1,149 @@
+name: Read public prints around the reentry signal
+on:
+  push:
+    branches: [ops/market-replay-20261205-entry]
+permissions:
+  contents: read
+jobs:
+  market:
+    if: github.event.before == '4daedf6e3b34b9e41976af9518998cba0e29cf3a' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read public Bitget and Binance history
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'python3 -' <<'PUBLIC_MARKET_REPLAY'
+          import base64
+          import gzip
+          import json
+          import time
+          from collections import defaultdict
+          from datetime import datetime, timedelta, timezone
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          
+          local = timezone(timedelta(hours=9))
+          def millis(hour, minute, second=0, ms=0):
+              return int(datetime(2026, 12, 5, hour, minute, second, ms * 1000, local).timestamp() * 1000)
+          
+          MARKET = {"symbol": "BTCUSDT", "productType": "USDT-FUTURES"}
+          BITGET = "https://api.bitget.com/api/v2/mix/market/"
+          
+          def get(path, parameters):
+              url = path + "?" + urlencode(parameters)
+              req = Request(url, headers={"User-Agent": "MarketHistory/1.0"})
+              with urlopen(req, timeout=10) as result:
+                  parsed = json.load(result)
+              if isinstance(parsed, list):
+                  return parsed
+              if parsed.get("code") != "00000":
+                  raise ValueError(f"{path}: {parsed.get('code')} {parsed.get('msg')}")
+              return parsed["data"]
+          
+          def candles(path):
+              return get(BITGET + path, {
+                  **MARKET, "granularity": "1m", "startTime": millis(19, 30),
+                  "endTime": millis(20, 0), "limit": 40,
+              })
+          
+          def trades():
+              start = millis(19, 33, 10, 250)
+              end = millis(19, 33, 12, 500)
+              params = {**MARKET, "startTime": start, "endTime": end, "limit": 1000}
+              seen = {}
+              complete = False
+              pages = 0
+              for _ in range(20):
+                  page = get(BITGET + "fills-history", params)
+                  pages += 1
+                  ids = [str(row["tradeId"]) for row in page]
+                  for row in page:
+                      if start <= int(row["ts"]) <= end:
+                          seen[str(row["tradeId"])] = row
+                  if len(page) < 1000 or (page and min(int(row["ts"]) for row in page) < start):
+                      complete = True
+                      break
+                  next_id = min(ids, key=int)
+                  if params.get("idLessThan") and int(next_id) >= int(params["idLessThan"]):
+                      # Recover if this server implements the time range but ignores idLessThan.
+                      earliest = min(int(row["ts"]) for row in page)
+                      if int(params["endTime"]) <= earliest:
+                          break
+                      params["endTime"] = earliest
+                      params.pop("idLessThan")
+                  else:
+                      params["idLessThan"] = next_id
+                  time.sleep(0.15)
+              series = sorted(seen.values(), key=lambda r: (int(r["ts"]), int(r["tradeId"])))
+              bins = defaultdict(list)
+              for r in series:
+                  bins[int(r["ts"])//250*250].append(float(r["price"]))
+              return {
+                  "size": len(series), "pages": pages, "complete": complete,
+                  "bounds": [int(series[0]["ts"]), int(series[-1]["ts"])] if series else [],
+                  "bins": [[k, v[0], max(v), min(v), v[-1], len(v)] for k,v in bins.items()],
+                  "near_signal": [[r["ts"],r["price"],r["size"],r["side"]] for r in series
+                                   if millis(19,33,10,500)<=int(r["ts"])<=millis(19,33,12,0)],
+              }
+          
+          def binance():
+              return get("https://fapi.binance.com/fapi/v1/klines", {
+                  "symbol": "BTCUSDT", "interval": "1m", "startTime": millis(19, 30),
+                  "endTime": millis(19, 52), "limit": 30,
+              })
+          
+          out = {}
+          for key, fn in {
+              "mark": lambda: candles("history-mark-candles"),
+              "market": lambda: candles("history-candles"),
+              "trades": trades,
+              "binance": binance,
+          }.items():
+              try:
+                  out[key] = fn()
+              except Exception as exc:
+                  out[key] = {"error": str(exc), "type": type(exc).__name__}
+          packed = base64.b64encode(gzip.compress(json.dumps(out, separators=(",", ":")).encode())).decode()
+          print("MARKET_REPLAY_BEGIN")
+          for n in range(0, len(packed), 120):
+              print(packed[n:n+120])
+          print("MARKET_REPLAY_END")
+          PUBLIC_MARKET_REPLAY
