@@ -1,0 +1,104 @@
+name: Deploy verified Bitget live release
+on:
+  push:
+    branches: [ops/live-rollout-4daedf6]
+permissions:
+  contents: read
+concurrency:
+  group: scalping-ec2
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.event.before == '4daedf6e3b34b9e41976af9518998cba0e29cf3a' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4daedf6e3b34b9e41976af9518998cba0e29cf3a
+      - name: Deploy checked-out revision
+        shell: bash
+        env:
+          TARGET_BITGET_ENV: live
+          DEPLOY_OPERATION: start
+          RELEASE_REVISION: 4daedf6e3b34b9e41976af9518998cba0e29cf3a
+          LOG_CERT_B64: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVGVENDQW4yZ0F3SUJBZ0lVZnFib2hIbXBUWHhYb0Y2cjNuUys1ZUlGbTlVd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0dqRVlNQllHQTFVRUF3d1BjMk5oYkhCbGNpMXliMnhzYjNWME1CNFhEVEkyTVRJd05URXdORGt3TlZvWApEVEkyTVRJd056RXdORGt3TlZvd0dqRVlNQllHQTFVRUF3d1BjMk5oYkhCbGNpMXliMnhzYjNWME1JSUJvakFOCkJna3Foa2lHOXcwQkFRRUZBQU9DQVk4QU1JSUJpZ0tDQVlFQW43aTk4QWwyZ0orRlZRWlZVbS9RZmhwb0lEYmwKektPZThaYXhZY2hiZVdPSFR0UThNVWdQWWlQUGZtUlFqNktNTmFQYytGSms5WGVhMkV1ZytLNjU2NGxZUFBuRAptREtxZFZUdGpkUWErUWNSUXF6eG42VTFYZmJ4UFp5Y0dRSlRaQlhoZ21UWVFLOE5ZZUFTekxPQkFnM2NuS1o2CjV0QlArbFkwVkNBV0tsQy91bFJLeDd5d0hOSHNJdndJNzNrbWo1N01yU0t4SnVGUW5SdStFdjAyWmtYSEZ3RksKbitTK2NrNXgzTnljaFg5YlZablJNeVgrV3d5VUJsNzA0LzFYNE16NW41T2tabndURkpJVDdVWHdOeFRNSlg3UgpYa3hOS3lvM2ZTZVhTL00zWnpxVWllMFZXZTR1em5RWk1QTWZ2ZDhaY0h3RGF4dVB2TDRER2V1RnpVUkxMdDFPCllNZGxvZ3ZZWG1PR3RBK2JVMnFWNnF4SjZmamxtSzVCTXo3cW5jd1JpWUFLVTlOcE1OM3NTOWlsMjRxWmc5eEkKZWJxcjNjNXk5d3loa2xuNjk2NFdJRVovUk1YWngrUjNsRW5oWjk2WFlJbDhKc1RWaWJWZURQSC9zL0djTGxiUwo5Q2NUOGdScXJIbmNxcXdOUDJ4RUJ6QkJLUDRBRkRyR1JiTGxBZ01CQUFHalV6QlJNQjBHQTFVZERnUVdCQlMyCnJNUXd6cEtSMXl6WHhpYkpzb2JjSUcrSXFUQWZCZ05WSFNNRUdEQVdnQlMyck1Rd3pwS1IxeXpYeGliSnNvYmMKSUcrSXFUQVBCZ05WSFJNQkFmOEVCVEFEQVFIL01BMEdDU3FHU0liM0RRRUJDd1VBQTRJQmdRQmdjRmZ4OXE4bQpkbWNwN3laaTBVV1FKeHBiWlQvS3l4THlBcGdtSHNEdHNPRUtoTVV5aUhCbnNIK25RbkZyNGRZUlg0TGEvaHUwCk56eEl1dzhpQ1l1YWkxN2IzQUJiZkxFTVBodHZYM1d0QTFFUURsQWIveGtya1U3L0lHcU5iVmdTZE92VHVlQmYKUFNLUUcrbXl2YjhCSzV3SkcyOWN0MkI2bUJITFpMYzFGK2FSUTV0NFR1Y3dpOU5YSk13bVRFUDhxNFJHbmpCTgp6NlIwRFNiQURyQ2hOTmJmVVBjd3N0YitsUWVRU3JKU2FjQjBUdVpDUm5ZUFc0TFIrSnF1ZUtBaG0xVE1oUCsrCk14aE9iZ1NnUWV1WGxNNnVseSs4V20xN0R5MlV5Uzg4NDNKcFpjRit5aFhXMFFZUUg2RmF0bzUxUTRmUmJ2N0IKcGEvYWRWKzEvVUdWRFFUb3VyN3ByMGRGVVBWejhBWkZ5WnQxY2Z4ZTlJbFl6TmtCb3lrcW5pSDhFMFdRNUNKWAp6WnJPU0J5bmphcTNDbFZWMjdoVmUyZ2pzWUNSWU1oem9SbnJaZHNHQkpsTTNzWVpLeGR3ellVR2d6Q3M4S2FICjdDRjBXSjdlRDUzWHdPWXozSlo3YURGTEFIUFE4M05mNlhkelNvMnlRNFpTdnR0OWRCcjJiQVU9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$TARGET_BITGET_ENV" == testnet || "$TARGET_BITGET_ENV" == live ]]
+          [[ "$DEPLOY_OPERATION" == prepare || "$DEPLOY_OPERATION" == start ]]
+          [[ "$RELEASE_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_REVISION" ]]
+          git archive HEAD | ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            "TARGET_BITGET_ENV=$TARGET_BITGET_ENV RELEASE_REVISION=$RELEASE_REVISION DEPLOY_OPERATION=$DEPLOY_OPERATION LOG_CERT_B64=$LOG_CERT_B64 "'
+            set -euo pipefail
+            umask 077
+            root="$HOME/scalping"
+            test -s "$root/.env"
+            install -d -m 700 "$root/releases"
+            release=$(mktemp -d "$root/releases/$RELEASE_REVISION.XXXXXX")
+            tar -xf - -C "$release"
+            cert="$release/.rollout-cert.pem"
+            capture="$release/.rollout-output"
+            start=$(date -u "+%Y-%m-%d %H:%M:%S UTC")
+            printf "%s" "$LOG_CERT_B64" | base64 -d > "$cert"
+            collect() {
+              status=$?
+              trap - EXIT
+              printf "SCALPER_LOG_BEGIN\n"
+              {
+                echo "Deployment output"
+                cat "$capture" 2>/dev/null || true
+                echo "Service journal since $start"
+                sudo -n journalctl -u scalping.service --since "$start" --no-pager -n 150 -o short-iso-precise || true
+              } | tail -c 40000 | openssl cms -encrypt -binary -aes-256-cbc -outform DER "$cert" | base64 -w 96 || true
+              printf "\nSCALPER_LOG_END\n"
+              rm -f -- "$cert" "$capture"
+              exit "$status"
+            }
+            trap collect EXIT
+            echo "Starting rollout of $RELEASE_REVISION"
+            bash "$release/deploy/systemd.sh" "$root" "$release" "$TARGET_BITGET_ENV" "$DEPLOY_OPERATION" > "$capture" 2>&1
+            service=scalping.service
+            started_pid=$(sudo -n systemctl show "$service" --property=MainPID --value)
+            [[ "$started_pid" =~ ^[1-9][0-9]*$ ]]
+            sleep 12
+            sudo -n systemctl is-active --quiet "$service"
+            [[ "$(sudo -n systemctl show "$service" --property=WorkingDirectory --value)" == "$release" ]]
+            [[ "$(sudo -n systemctl show "$service" --property=MainPID --value)" == "$started_pid" ]]
+            echo "Verified requested release remains active with the same process"
+            sudo -n systemctl show "$service" --property=ActiveState,SubState,MainPID,NRestarts --no-pager
+          '
