@@ -1,0 +1,236 @@
+name: Check archived prints for early gap exits
+on:
+  push:
+    branches: [ops/tp15-archive-20261206]
+permissions:
+  contents: read
+jobs:
+  archive:
+    if: github.event.before == '4daedf6e3b34b9e41976af9518998cba0e29cf3a' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read historical market archive and verify examples
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'bash -se' <<'AUDIT'
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVEekNDQW5lZ0F3SUJBZ0lVRmJDVjhFN080cy9CZnZkbGpnTE96VUFINzVNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0Z6RVZNQk1HQTFVRUF3d01jMk5oYkhCbGNpMTBjREUxTUI0WERUSTJNVEl3TmpFeE1qUXpNVm9YRFRJMgpNVEl3T0RFeE1qUXpNVm93RnpFVk1CTUdBMVVFQXd3TWMyTmhiSEJsY2kxMGNERTFNSUlCb2pBTkJna3Foa2lHCjl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUF2ZTJDYjhkY1Y3T3BsbWE2RHozcXNONE55UnRCMnQycHBjbEQKUGN3aVdiVWlGUFZINzVVTkRxUThnakI1eHAwSDVBbUl1TjZYMUZlblUxejRRQmRlWjNLZWFJN3AwTFgzSEh5RApoVWhrTGM3ekJkQ0dzYmREK2t2T0N3bHJsU2xKUnZ4eXZwdG11Um8zVmxTSnR3QTVDNEQrRUJWMHlOVWdtcUZXCitZeEgwRGxsYStRRGV4QkZBQWI5OFV2ZUJoS1ljTWFkdDMwaVJ0N2txNVhGdlhWRXhEYVlTVXBCM0VTaWxMZDkKdFlUa0Q5Q1dpM012OVdBdWNLMURRTkdjc0s4MXQvN3R1Q29qMDJ5a2loMXFkRHhKSENaQWhrV2FjTjZhQm5QSApBZlNaRVJwalNHZW9JOHpYVEx1YnZWbDNsaXY0d2pDU01pR0RHKzJOR1BWMUZ5TFBaT3N5QjVsWU9Tdm83VHUvCjhIRkZrSnplSTFKUDlVdVZVd2lSdzBlcTc5NkgrSGc2a0ZsUnpwZjFNWk43UW5OazNGS3hPSGl5Tm5xZEhLNEkKdk15M0FIb29lRnk0dHRRQ2ZOUDk4TUxPelRTbEE5S0dQOTZSaU1MQ3Z2VGxNWkY3ZGo4S1FrVFhBb3cyQ01LKwpOYzdtVjVoZ0pYdnFQRzh5b1NhSmFFUDhlTGJSQWdNQkFBR2pVekJSTUIwR0ExVWREZ1FXQkJTanJDTThYMkxtCmZiS0luRFpMYnEyTkRlZVA0ekFmQmdOVkhTTUVHREFXZ0JTanJDTThYMkxtZmJLSW5EWkxicTJORGVlUDR6QVAKQmdOVkhSTUJBZjhFQlRBREFRSC9NQTBHQ1NxR1NJYjNEUUVCQ3dVQUE0SUJnUUFJUVl0cjVORWVwTG02TmRIZwppZVV6QU41OFRzTTJ1ZURFWVRtZ2NSRkFrTFkyejRmaHhXT2dWdFY2YUwzZFlMQVRkUHhIeThPa1NHeGhjZnNBClBPdGxMbjlubklQNVdadDNkaklHQnBxc0xKblhtaUI5a2JZWlhCbExrSG9WZWVYaDRabmVOZEFWNUJjcE02OFAKTlNnazZpRmh5RVdzUDNadVR4MnVpdDJRQjdwTHM0V0VNQXMrNFZLMkJDQnF5eVVJd0xvL1VlZE52MStLYzBZRQo3czExR2NVaFQxNm40d0xnUHlabSt1M2ZlVVhObDd2RHgzK2k0YlZ2UzUzM2M4Rmk0TzdTNEZpVWo5SVJWS1VGCmViRk9VV240a0VKeC9GUlRtZDhsd0g1NGkxWlgva0lzOXoraUZ3eDVsUlFGbzlMRHRZNzMwSng3WVV6T0doMmcKWEsyUytUc0ZNcWo2MEZqNFpXVk50UG85bG1XNEs0Y21YK05uMCtQeGovbGJVNnlETWdlL2NkbWY3TUlyRE0wUgpqQmJ0YWY3VnVVZm16U0lJVVFJMkppN0k0THBQNnhXc1hjaVlFbDdBU2FvZ1NwbFhrMnlkdjYzOTRiNGVuL1JqCmlEeTRiQ3p5c3RnZ1ZubS9XMis0WjU3dXhSd2ZyVjkvbkZPc3NtRXNvc1NPVm1jPQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==' | base64 -d > "$scratch/cert.pem"
+          sudo -n journalctl -u scalping.service --since="2026-12-03 15:00:00 UTC" \
+            -g "trade_event|streams are ready" --no-pager -q -o json \
+            --output-fields=__REALTIME_TIMESTAMP,MESSAGE > "$scratch/journal.jsonl"
+          nice -n 10 python3 - "$scratch/journal.jsonl" 1796556303170 > "$scratch/archive.json" <<'PYTHON'
+          import json
+          import sys
+          import time
+          from bisect import bisect_right
+          from decimal import Decimal
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          
+          D=Decimal
+          M=60000
+          SYMBOL="BTCUSDT"
+          BITGET="https://api.bitget.com/api/v2/mix/market/"
+          BINANCE="https://fapi.binance.com/fapi/v1/"
+          path, cutoff_s=sys.argv[1:]
+          cutoff=int(cutoff_s)
+          events=[]
+          cutover=None
+          for line in Path(path).read_text().splitlines():
+              row=json.loads(line)
+              stamp=int(row["__REALTIME_TIMESTAMP"])//1000
+              if stamp>cutoff:
+                  continue
+              msg=row["MESSAGE"]
+              if "Binance signal and Bitget market/account streams are ready" in msg and cutover is None:
+                  cutover=stamp
+              if "trade_event " in msg:
+                  events.append((stamp,json.loads(msg.split("trade_event ",1)[1])))
+          if cutover is None:
+              raise RuntimeError("Bitget cutover unavailable")
+          
+          requested={str(e.get("client_id")):t for t,e in events if e["event"]=="order_requested"}
+          filled={str(e.get("client_id")) for t,e in events if e["event"]=="order_filled"}
+          entries=[(t,e) for t,e in events if e["event"]=="order_requested" and
+                   e.get("action")=="entry" and str(e.get("client_id")) in filled]
+          entry_times=[t for t,e in entries]
+          volume=[(t,e) for t,e in events if e["event"]=="volume_signal"]
+          cases=[]
+          for complete,e in events:
+              reason=e.get("reason") or {}
+              if (e["event"]!="order_filled" or not isinstance(reason,dict)
+                      or reason.get("rule")!="range_gap_tp"):
+                  continue
+              t=requested.get(str(e.get("client_id")),complete)
+              direction=int(e["direction"]); d=D(direction); roe=D(reason["observed_roe"])
+              entry=D(reason["quote"])/(1+d*roe/10000); qty=D(e["filled_qty"])
+              target=entry*(1+d*D(15)/10000)
+              adds=int(e.get("adds") or 0)
+              anchor=int(reason["anchor"] or (t//M*M))
+              ix=bisect_right(entry_times,complete)
+              next_order=entries[ix] if ix<len(entries) else None
+              nominal_end=min(cutoff,cutover if t<cutover else cutoff)
+              conflicts=[(nominal_end,"exchange_switch" if t<cutover else "cutoff")]
+              if next_order and next_order[0]<nominal_end:
+                  conflicts.append((next_order[0],"next_entry"))
+              if adds<4:
+                  matching=next((stamp for stamp,signal in volume if t<stamp<nominal_end
+                                and signal["candle_direction"]==-direction
+                                and int(signal["candle_time"])>anchor),None)
+                  if matching is not None:
+                      conflicts.append((matching,"volume_add"))
+                  if next_order and next_order[0]<nominal_end:
+                      signal=next_order[1].get("reason") or {}
+                      if signal.get("candle_direction")==-direction and int(signal.get("candle_time") or 0)>anchor:
+                          conflicts.append((next_order[0],"volume_add"))
+              until,conflict=min(conflicts,key=lambda q:(q[0],0 if q[1]=="volume_add" else 1))
+              cases.append({
+                  "id":len(cases)+1,"venue":"binance" if t<cutover else "bitget",
+                  "start":t,"fill_time":complete,"direction":direction,"adds":adds,"anchor":anchor,
+                  "entry":str(entry),"quote":reason["quote"],"roe":str(roe),"qty":str(qty),
+                  "actual_fill":e.get("price"),"target":str(target),"risk":str(entry*(1-d*D(90)/10000)),
+                  "end":until,"boundary":conflict,"next_entry":next_order[0] if next_order else None,
+              })
+          
+          
+          import tempfile
+          from zipfile import ZipFile
+          
+          def archive_first_hits():
+              focus=[c for c in cases if c["venue"]=="binance"][:5]
+              active={c["id"]:c for c in focus}
+              results={}
+              earliest=min(c["start"] for c in focus)
+              last_needed=max(c["end"] for c in focus)
+              archive=("https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/"
+                       "BTCUSDT-aggTrades-2026-12-04.zip")
+              with tempfile.TemporaryFile() as data:
+                  req=Request(archive,headers={"User-Agent":"Public-market-replay/1.0"})
+                  with urlopen(req,timeout=12) as response:
+                      begin=time.monotonic()
+                      while True:
+                          block=response.read(1024*1024)
+                          if not block:
+                              break
+                          data.write(block)
+                          if data.tell()>200_000_000 or time.monotonic()-begin>50:
+                              raise RuntimeError("Archive download exceeded the read budget")
+                  byte_size=data.tell()
+                  data.seek(0)
+                  with ZipFile(data) as zipped:
+                      name=next(x for x in zipped.namelist() if x.endswith(".csv"))
+                      last=-1
+                      coverage=[None,None]
+                      targets={c["id"]:(D(c["target"]),D(c["risk"]),c["direction"]) for c in focus}
+                      with zipped.open(name) as stream:
+                          for line in stream:
+                              if not active:
+                                  break
+                              parts=line.strip().split(b",",6)
+                              if len(parts)<6 or not parts[5].isdigit():
+                                  continue
+                              ts=int(parts[5])
+                              if ts>10**15:
+                                  ts//=1000
+                              if ts<last:
+                                  raise ValueError("Archive timestamps were not in order")
+                              last=ts
+                              if coverage[0] is None:
+                                  coverage[0]=ts
+                              coverage[1]=ts
+                              if ts<earliest:
+                                  continue
+                              if ts>=last_needed:
+                                  break
+                              for key,c in list(active.items()):
+                                  if ts<c["start"]:
+                                      continue
+                                  if ts>=c["end"]:
+                                      results[key]={"outcome":c["boundary"],"at":c["end"]}
+                                      active.pop(key)
+                                      continue
+                                  p=D(parts[1].decode())
+                                  target,risk,direction=targets[key]
+                                  if direction*p>=direction*target:
+                                      results[key]={"outcome":"target","at":ts,"px":str(p)}
+                                      active.pop(key)
+                                  elif ts>=c["anchor"]+M and direction*p<=direction*risk:
+                                      results[key]={"outcome":"roe_add","at":ts,"px":str(p)}
+                                      active.pop(key)
+                      for key,c in active.items():
+                          if last>=c["end"]:
+                              results[key]={"outcome":c["boundary"],"at":c["end"]}
+                          else:
+                              results[key]={"outcome":"unknown"}
+              return {"size":byte_size,"coverage":coverage,"results":results}
+          
+          def example_bars(case_id, end):
+              c=cases[case_id-1]
+              args={"symbol":"BTCUSDT","productType":"USDT-FUTURES","granularity":"1m",
+                    "startTime":c["start"]//M*M,"endTime":end//M*M+M,"limit":24}
+              req=Request(BITGET+"history-candles?"+urlencode(args),headers={"User-Agent":"Public-market-replay/1.0"})
+              with urlopen(req,timeout=10) as r:
+                  result=json.load(r)
+              if result.get("code")!="00000":
+                  raise ValueError(str(result.get("msg")))
+              return result["data"]
+          
+          out={}
+          try:
+              out["archive"]=archive_first_hits()
+          except Exception as err:
+              out["archive"]={"error":type(err).__name__+": "+str(err)}
+          for case_id, span in ((8,240000),(39,540000)):
+              try:
+                  out[str(case_id)]=example_bars(case_id,cases[case_id-1]["start"]+span)
+              except Exception as err:
+                  out[str(case_id)]={"error":str(err)}
+          print(json.dumps(out,separators=(",",":")))
+          PYTHON
+          echo "TP15_ARCHIVE_BEGIN"
+          gzip -c "$scratch/archive.json" | \
+            openssl cms -encrypt -binary -aes-256-cbc -outform DER "$scratch/cert.pem" | base64 -w 96
+          printf '\nTP15_ARCHIVE_END\n'
+          AUDIT
