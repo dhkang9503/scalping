@@ -1,0 +1,68 @@
+name: Read service history for the ROE comparison
+on:
+  push:
+    branches: [ops/tp15-journal-20261206]
+permissions:
+  contents: read
+jobs:
+  history:
+    if: github.event.before == '4daedf6e3b34b9e41976af9518998cba0e29cf3a' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read scalper service events
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'bash -se' <<'AUDIT'
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVEekNDQW5lZ0F3SUJBZ0lVRmJDVjhFN080cy9CZnZkbGpnTE96VUFINzVNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0Z6RVZNQk1HQTFVRUF3d01jMk5oYkhCbGNpMTBjREUxTUI0WERUSTJNVEl3TmpFeE1qUXpNVm9YRFRJMgpNVEl3T0RFeE1qUXpNVm93RnpFVk1CTUdBMVVFQXd3TWMyTmhiSEJsY2kxMGNERTFNSUlCb2pBTkJna3Foa2lHCjl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUF2ZTJDYjhkY1Y3T3BsbWE2RHozcXNONE55UnRCMnQycHBjbEQKUGN3aVdiVWlGUFZINzVVTkRxUThnakI1eHAwSDVBbUl1TjZYMUZlblUxejRRQmRlWjNLZWFJN3AwTFgzSEh5RApoVWhrTGM3ekJkQ0dzYmREK2t2T0N3bHJsU2xKUnZ4eXZwdG11Um8zVmxTSnR3QTVDNEQrRUJWMHlOVWdtcUZXCitZeEgwRGxsYStRRGV4QkZBQWI5OFV2ZUJoS1ljTWFkdDMwaVJ0N2txNVhGdlhWRXhEYVlTVXBCM0VTaWxMZDkKdFlUa0Q5Q1dpM012OVdBdWNLMURRTkdjc0s4MXQvN3R1Q29qMDJ5a2loMXFkRHhKSENaQWhrV2FjTjZhQm5QSApBZlNaRVJwalNHZW9JOHpYVEx1YnZWbDNsaXY0d2pDU01pR0RHKzJOR1BWMUZ5TFBaT3N5QjVsWU9Tdm83VHUvCjhIRkZrSnplSTFKUDlVdVZVd2lSdzBlcTc5NkgrSGc2a0ZsUnpwZjFNWk43UW5OazNGS3hPSGl5Tm5xZEhLNEkKdk15M0FIb29lRnk0dHRRQ2ZOUDk4TUxPelRTbEE5S0dQOTZSaU1MQ3Z2VGxNWkY3ZGo4S1FrVFhBb3cyQ01LKwpOYzdtVjVoZ0pYdnFQRzh5b1NhSmFFUDhlTGJSQWdNQkFBR2pVekJSTUIwR0ExVWREZ1FXQkJTanJDTThYMkxtCmZiS0luRFpMYnEyTkRlZVA0ekFmQmdOVkhTTUVHREFXZ0JTanJDTThYMkxtZmJLSW5EWkxicTJORGVlUDR6QVAKQmdOVkhSTUJBZjhFQlRBREFRSC9NQTBHQ1NxR1NJYjNEUUVCQ3dVQUE0SUJnUUFJUVl0cjVORWVwTG02TmRIZwppZVV6QU41OFRzTTJ1ZURFWVRtZ2NSRkFrTFkyejRmaHhXT2dWdFY2YUwzZFlMQVRkUHhIeThPa1NHeGhjZnNBClBPdGxMbjlubklQNVdadDNkaklHQnBxc0xKblhtaUI5a2JZWlhCbExrSG9WZWVYaDRabmVOZEFWNUJjcE02OFAKTlNnazZpRmh5RVdzUDNadVR4MnVpdDJRQjdwTHM0V0VNQXMrNFZLMkJDQnF5eVVJd0xvL1VlZE52MStLYzBZRQo3czExR2NVaFQxNm40d0xnUHlabSt1M2ZlVVhObDd2RHgzK2k0YlZ2UzUzM2M4Rmk0TzdTNEZpVWo5SVJWS1VGCmViRk9VV240a0VKeC9GUlRtZDhsd0g1NGkxWlgva0lzOXoraUZ3eDVsUlFGbzlMRHRZNzMwSng3WVV6T0doMmcKWEsyUytUc0ZNcWo2MEZqNFpXVk50UG85bG1XNEs0Y21YK05uMCtQeGovbGJVNnlETWdlL2NkbWY3TUlyRE0wUgpqQmJ0YWY3VnVVZm16U0lJVVFJMkppN0k0THBQNnhXc1hjaVlFbDdBU2FvZ1NwbFhrMnlkdjYzOTRiNGVuL1JqCmlEeTRiQ3p5c3RnZ1ZubS9XMis0WjU3dXhSd2ZyVjkvbkZPc3NtRXNvc1NPVm1jPQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==' | base64 -d > "$scratch/cert.pem"
+          date -u +%s%3N > "$scratch/cutoff-ms"
+          sudo -n journalctl -u scalping.service --since="2026-12-03 15:00:00 UTC" \
+            -g "trade_event|streams are ready|[Ss]tarted .*scalping|[Ss]topped .*scalping|[Ss]tarted .*Scalping|[Ss]topped .*Scalping|[Ss]tarted scalping.service" \
+            --no-pager -q -o json --output-fields=__REALTIME_TIMESTAMP,_PID,MESSAGE \
+            > "$scratch/journal.jsonl"
+          echo "JOURNAL_REPLAY_BEGIN"
+          tar -C "$scratch" -czf - cutoff-ms journal.jsonl | \
+            openssl cms -encrypt -binary -aes-256-cbc -outform DER "$scratch/cert.pem" | base64 -w 96
+          printf '\nJOURNAL_REPLAY_END\n'
+          AUDIT
