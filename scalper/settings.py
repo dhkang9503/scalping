@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 D = Decimal
+PROFIT_BOOST_ROUNDS = 3
 
 
 @dataclass(frozen=True)

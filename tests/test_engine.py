@@ -26,6 +26,8 @@ class Exchange:
         self.market_calls = []
         self.fill_details = {}
         self.pin = D(100000)
+        self.market_fee = D(0)
+        self.market_exit_pnl = D(0)
 
     async def position(self):
         return self.pos
@@ -53,6 +55,9 @@ class Exchange:
         result = {"status": "FILLED", "executedQty": str(qty), "orderId": oid,
                   "avgPrice": str(self.pin)}
         self.orders[oid] = result
+        self.fill_details[oid] = [{"qty": str(qty),
+                                  "realizedPnl": self.market_exit_pnl if reduce else D(0),
+                                  "commission": self.market_fee, "commissionAsset": "USDT"}]
         return result
 
     async def submit_working(self, order):
@@ -174,6 +179,68 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.engine.handle_command("/start"),
                          await self.engine.handle_command("/settings"))
 
+    async def test_profit_boost_uses_fee_adjusted_profit_for_three_entries(self):
+        self.assertFalse(self.engine.profit_boost_enabled)
+        await self.engine.handle_command("/set profit_boost on")
+        self.exchange.market_fee = D(".25")
+        cycles = (("6", "2.5", "2", 1), ("8", "-.5", "-1", 2),
+                  ("6", "3.5", "3", 3), ("9", "6.5", "6", 0))
+        for offset, (margin, gross, net, next_round) in enumerate(cycles):
+            with self.assertLogs("scalper.engine", "INFO") as logs:
+                await self.candle(offset)
+                qty = D(margin) / 1000
+                self.assertEqual(self.exchange.market_calls[-1], ("SELL", qty, False))
+                self.exchange.market_exit_pnl = D(gross)
+                await self.engine.market("exit", qty, "BUY", True)
+                await self.engine.reconcile()
+                await self.engine.reconcile()
+            self.assertEqual(self.engine.profit_boost_round, next_round)
+            self.assertEqual(D(self.engine.profit_boost_pnl), D(net))
+            self.assertEqual(sum("profit_boost_cycle_closed" in line for line in logs.output), 1)
+            restored = Engine(self.exchange, self.store, self.alerts.append)
+            self.assertEqual(restored.profit_boost_round, next_round)
+            self.assertEqual(restored.profit_boost_pnl, self.engine.profit_boost_pnl)
+            if offset == 1:
+                status = await restored.handle_command("/settings")
+                self.assertIn("다음 2/3회차", status)
+                self.assertIn("-1.0000 USDT", status)
+                self.assertIn("가산 예정 +0.0000 USDT", status)
+        await self.candle(4)
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".006"), False))
+
+    async def test_profit_boost_includes_partial_exit_fees_and_waits_until_flat(self):
+        await self.engine.handle_command("/set profit_boost on")
+        self.exchange.market_fee = D(".20")
+        await self.candle()
+        await self.candle(1)
+        self.exchange.fill(self.engine.orders["profit"], D(".006"), D("-.006"), D(99900), "2")
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.profit_boost_round, 0)
+        self.exchange.market_exit_pnl = D(".5")
+        await self.engine.market("exit", D(".006"), "BUY", True)
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.profit_boost_round, 1)
+        self.assertEqual(D(self.engine.profit_boost_pnl), D(".9"))
+
+    async def test_profit_boost_falls_back_to_base_when_over_cap_or_fills_are_missing(self):
+        await self.engine.handle_command("/set profit_boost on")
+        self.engine.profit_boost_round = 1
+        self.engine.profit_boost_pnl = "100"
+        self.exchange.trades = AsyncMock(return_value=[])
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.candle()
+            await self.engine.market("exit", D(".006"), "BUY", True)
+            await self.engine.reconcile()
+        self.assertIn('"reason": "margin_cap"', "\n".join(logs.output))
+        self.assertIn('"pnl_status": "incomplete_fills"', "\n".join(logs.output))
+        self.assertEqual(self.engine.profit_boost_round, 2)
+        self.assertIsNone(self.engine.profit_boost_pnl)
+        await self.candle(1)
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".006"), False))
+        await self.engine.handle_command("/set profit_boost off")
+        self.assertEqual(self.engine.profit_boost_round, 0)
+        self.assertIsNone(self.engine.profit_boost_orders)
+
     async def test_status_fetches_account_and_position_without_entering_order_queue(self):
         self.exchange.balance = AsyncMock(return_value=(D(100), D("98.25")))
         self.exchange.pos = Position(D("-.002"), D(51000), D(55000))
@@ -251,6 +318,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.trade.adds, 2)
 
     async def test_fourth_full_stop_ends_trade(self):
+        await self.engine.handle_command("/set profit_boost on")
+        self.engine.profit_boost_round = 2
+        self.engine.profit_boost_pnl = "-1"
         await self.max_position()
         for retry in range(4):
             self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
@@ -258,8 +328,11 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             await self.engine.reconcile()
             if retry < 3:
                 self.assertEqual(self.engine.trade.retries, retry + 1)
+                self.assertEqual(self.engine.profit_boost_round, 2)
         self.assertIsNone(self.engine.trade)
         self.assertEqual(len(self.exchange.market_calls), 8)
+        self.assertEqual(self.engine.profit_boost_round, 0)
+        self.assertEqual(D(self.engine.profit_boost_pnl), D("-324"))
 
     async def test_stop_waiting_for_fill_is_logged_once(self):
         await self.max_position()

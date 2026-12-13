@@ -88,6 +88,11 @@ sudo -n systemctl daemon-reload
 if sudo -n systemctl restart "$service" && sudo -n systemctl is-active --quiet "$service"; then
     sudo -n systemctl enable "$service"
     sudo -n systemctl show "$service" --property=ActiveState,SubState,MainPID --no-pager
+    invocation=$(sudo -n systemctl show "$service" --property=InvocationID --value)
+    if [[ -n "$invocation" ]]; then
+        sudo -n journalctl -u "$service" "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat |
+            grep -E ' (Binance signal and Bitget market/account streams are ready|Profit boost setting at startup: (on|off))$' || true
+    fi
     exit 0
 fi
 

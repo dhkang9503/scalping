@@ -28,9 +28,9 @@ async def notify_when_ready(engine):
         await asyncio.sleep(0.25)
     if address.startswith("@"):
         address = "\0" + address[1:]
+    logging.info("Binance signal and Bitget market/account streams are ready")
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
         connection.sendto(b"READY=1", address)
-    logging.info("Binance signal and Bitget market/account streams are ready")
 
 
 async def run(env, store):
@@ -39,6 +39,7 @@ async def run(env, store):
         exchange = Bitget(session, env)
         telegram = Telegram(session, env)
         engine = Engine(exchange, store, telegram.notify)
+        logging.info("Profit boost setting at startup: %s", "on" if engine.profit_boost_enabled else "off")
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(engine.run())
             tasks.create_task(engine.timer())

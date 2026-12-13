@@ -3,6 +3,7 @@ import logging
 
 import aiohttp
 
+from .settings import PROFIT_BOOST_ROUNDS
 from .strategy import D, LEVERAGE, SYMBOL, roe_at
 
 
@@ -31,6 +32,8 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 <code>/set weights 0.6 8 1</code> — 첫 비중 0.6%, 최대 8%, 멘징 후 잔량 1%를 한 번에 변경
 <code>/set max_margin_pct 8</code> — 최대 비중 8%
 <code>/set recovery_keep_pct 1</code> — 멘징 후 남길 비중 1%
+<code>/set profit_boost on</code> / <code>/set profit_boost off</code> — 직전 순이익을 다음 첫 진입 증거금에 최대 3회 반영
+순손익이 0 이하면 기본 비중으로 진입. 3회 완료 또는 완전손절 시 기본 비중으로 초기화.
 
 🎯 <b>익절과 손절</b>
 <code>/set first_roe 40</code> — 첫 비중 익절 +40% ROE
@@ -141,7 +144,8 @@ def account_status_message(wallet, available, position, quote):
     return TelegramHTML("\n".join(lines))
 
 
-def settings_message(active, saved, *, mode, ready):
+def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_round=0, boost_pnl=None,
+                     boost_in_progress=False):
     def display(key, unit="", *, signed=False):
         def format_value(value):
             if key == "stop_kind":
@@ -156,6 +160,21 @@ def settings_message(active, saved, *, mode, ready):
 
     status = "🟢 거래소 연결 완료" if ready else "🟡 거래소 동기화 대기"
     mode_label = "자동매매" if mode == "auto" else "자동 진입 · 수동 청산"
+    boost = "수익금 증액 꺼짐"
+    if boost_enabled:
+        boost = "수익금 증액 켜짐"
+        if boost_in_progress:
+            if boost_round:
+                boost += f" · {boost_round}/{PROFIT_BOOST_ROUNDS}회차 진행 중"
+            boost += " · 다음 진입 증액은 정산 후 계산"
+        elif boost_round:
+            pnl = D(boost_pnl) if boost_pnl is not None else None
+            pnl_label = f"{pnl:+.4f} USDT" if pnl is not None else "미확인"
+            bonus = max(D(0), pnl or D(0))
+            boost += (f" · 다음 {boost_round}/{PROFIT_BOOST_ROUNDS}회차\n"
+                      f"직전 순손익 {pnl_label} · 가산 예정 +{bonus:.4f} USDT")
+        else:
+            boost += " · 다음 진입 기본 비중"
     return TelegramHTML(
         f"⚙️ <b>{SYMBOL} 봇 설정</b>\n"
         f"{status} · {mode_label}\n"
@@ -163,7 +182,8 @@ def settings_message(active, saved, *, mode, ready):
         "📊 <b>진입과 비중</b>\n"
         f"거래량 기준 {display('volume', ' BTC')} · 1분봉\n"
         f"손실 물타기 {display('add_loss_roe', '%', signed=True)} ROE 이하\n"
-        f"첫 진입 <b>{display('entry_pct', '%')}</b> · 최대 <b>{display('max_margin_pct', '%')}</b>\n\n"
+        f"첫 진입 <b>{display('entry_pct', '%')}</b> · 최대 <b>{display('max_margin_pct', '%')}</b>\n"
+        f"{boost}\n\n"
         "🎯 <b>익절과 손절</b>\n"
         f"첫 비중 {display('first_roe', '%', signed=True)} ROE · "
         f"순환매 {display('rotation_roe', '%', signed=True)} ROE\n"
