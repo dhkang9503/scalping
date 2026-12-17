@@ -1,0 +1,184 @@
+name: Read closed BTCUSDT history once
+on:
+  push:
+    branches: [ops/closed-history-20261217]
+permissions:
+  contents: read
+concurrency:
+  group: scalping-ec2
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'dhkang9503/scalping' && github.event.before == 'd339eda60347d360400c5a010e7e9b4ab93d6af9' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read exchange history and service journal
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'bash -se' <<'REMOTE_AUDIT'
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVLekNDQXBPZ0F3SUJBZ0lVRzFUcHVpaW5BZzIzYTBjU0UwNU5xQzJLczE0d0RRWUpLb1pJaHZjTkFRRUwKQlFBd0pURWpNQ0VHQTFVRUF3d2FkR1Z0Y0c5eVlYSjVMWEpsWVdSdmJteDVMV2hwYzNSdmNua3dIaGNOTWpZeApNakUzTURJME1UUXdXaGNOTWpZeE1qRTVNREkwTVRRd1dqQWxNU013SVFZRFZRUUREQnAwWlcxd2IzSmhjbmt0CmNtVmhaRzl1YkhrdGFHbHpkRzl5ZVRDQ0FhSXdEUVlKS29aSWh2Y05BUUVCQlFBRGdnR1BBRENDQVlvQ2dnR0IKQUo5K3ltRTQ1bk5HK1pMcFdvVzZjRWZ2VDRBV0N6VWhJTFFtalQyd2pXNlQwR2FJcG00UU14OExHSmNYZVJGZwpQeVBiL1JKL2Q4SEhNWVZpSFppZTJIK1ZnZHYrYzJEcDIvM1VxK3pmZ3lHWHVhWktteng2aitudTFLcUpnMWw1Cm9ZbENqc0I3QXhuaVIwQkZ1eEVkNGpST2x1ZVRhWWFZNTIrTEVVUit4ZkpDNXlQeGRyQ3BOU2hTQ0M3VnZIQjIKV3NUSSt6bWJyNk9qMm9YWk9zWVdyc0ZqRWg2Slg3YzJUWG9iZTdpcG9rQjU2OHhjRlYrTVNYY0dSSzQ0SmtyKwo4QzZGbnEvei9HbzduS1F1SXJEZXVIbkhpNTRVUW5rK3Y2cFNDSWprSjVVRWxQRFVYN21DdGc3cjN3ZGtuVEZkClFnaEFjQ1k5aGZlc2NmYXdRSlNRMXUzeTFDTVM0YVpxMGdYSEFoMzVpWmxsQmN4YU9jMGNuVFQwL1JTbVU5MzAKNjlYdmI0d3JWVFh6VDY1eERUSitXcHcyRDEwNnV2WWRjdDBNbkNUNlRlUERpM2RrTzM2dlZGS0xSbjZCY3ZjYQovbmZyVWM3MDJZRjJHamFqeG5WM0czeVBnYjRMcWVNWWFOcDJ4T1BOQTVUK3NYVFZ1blRiRmhyNnVCOUJLOC9uClZRSURBUUFCbzFNd1VUQWRCZ05WSFE0RUZnUVVLSlVFZVNvWURtVU90TUVESUNiT3BXemRvOWt3SHdZRFZSMGoKQkJnd0ZvQVVLSlVFZVNvWURtVU90TUVESUNiT3BXemRvOWt3RHdZRFZSMFRBUUgvQkFVd0F3RUIvekFOQmdrcQpoa2lHOXcwQkFRc0ZBQU9DQVlFQVVoZFV6TVgzeGk5UU5hcFpTK09kdU1CUWhyTVdYR0pxbXAvWW82ZE56MGxECkMzRFkxd0MzYTRzd0ZPbThjTktLSHR1RHo3SXMyeGE4TWI1QWlZZEhXMVR2Y3p2WFB4Tzc4S3Rrb1lMM2xqTkoKWUd5WXFpRzlyRUhaV1NwY2pNQkxMNm54K1YwOE03UTJTUUZMeDcrRE1yKzRHeVZFMHVaYW9nMGc2MFlpcW9EVApFRTFBTng2Y3RRMmsybXg1ZkF5a0VqZzFscjhuOFdhanl4RUhqVDlsd3k4OWRSeHhTY0pPUEhjaFpha3pkakFOCjF2ZmlmSkxDTzNDMUh2VjFMbUFNNjJhT1M3RHY3VHI4enZyRDl5TEYrVXZmNU5kbGJWUG45K0NDZG95NUl5a2gKanBXZkNDM1RyOFNqUFVMOEdpSHF6WmZEUDRpTFRQM0F0UmVjUjNmazIrZ1dRMkZRenZod0xmYkRxczhxanlpSAp3L1phZVdFcTNJU25rV012VUR1bXcxV0pCb3o3ZUJLUmdPa1lzQnQ5SzdiRzFUbHJzNFVWaDR2Zk52RUNPK1RUCitSY0k3OW5mS2lrOEtBZkdreGVHREEvNTdCZU4ySTdaZFE0Tk5wMFY5aSsrTnZEY1h1OGFhSFBDcGN0QjZaSWUKUE1zUWltSFFGd1M1RlRPeEgxUHgKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=' | base64 -d > "$scratch/cert.pem"
+          cat > "$scratch/read.py" <<'PYTHON'
+          import asyncio, json, sys, time
+          from decimal import Decimal as D
+          import aiohttp
+          from scalper.bitget import Bitget, MARKET, MIX
+          from scalper.settings import Environment
+
+          START = 1796050800000
+          END = min(int(time.time()*1000), 1797519599999)
+          data = {'start': START, 'end': END, 'errors': []}
+          labels = {}
+          def label(oid):
+              return labels.setdefault(str(oid), len(labels)+1) if oid else None
+
+          async def scan(exchange, endpoint, fields, key):
+              by_id = {}
+              for a in range(START, END+1, 5*86400000):
+                  b = min(END, a+5*86400000-1)
+                  cursor = None
+                  for i in range(25):
+                      params = dict(MARKET, startTime=str(a), endTime=str(b), limit='100')
+                      if cursor:
+                          params['idLessThan'] = cursor
+                      for attempt in range(2):
+                          try:
+                              await asyncio.sleep(.2+attempt)
+                              page = await exchange.req('GET', MIX+endpoint, **params)
+                              break
+                          except Exception as err:
+                              if attempt:
+                                  data['errors'].append([endpoint,a,i,type(err).__name__,str(getattr(err,'code',None))[:12]])
+                                  page = None
+                      if not page:
+                          break
+                      rows = next((page[k] or [] for k in fields if k in page),None)
+                      if rows is None:
+                          data['errors'].append([endpoint,a,i,'missing rows'])
+                          break
+                      for r in rows:
+                          if r.get('symbol') == 'BTCUSDT' and r.get('marginCoin','USDT')=='USDT':
+                              by_id[r[key]]=r
+                      if len(rows)<100:
+                          break
+                      nxt=page.get('endId')
+                      if not nxt or cursor==nxt:
+                          data['errors'].append([endpoint,a,i,'pagination'])
+                          break
+                      cursor=nxt
+              return list(by_id.values())
+
+          def journal():
+              logs=[]
+              for line in sys.stdin:
+                  try:
+                      ev=json.loads(line)
+                      m=json.loads(ev['MESSAGE'].split('trade_event ',1)[1])
+                      t=int(ev['__REALTIME_TIMESTAMP'])//1000
+                      if m.get('symbol','BTCUSDT')!='BTCUSDT' or not START<=t<=END:continue
+                      if m['event']=='order_filled' and D(m['price'])>0:
+                          logs.append([t,label(m.get('order_id')),m['action'],m['side'],m['filled_qty'],m['price'],m.get('remaining_qty'),m.get('remaining_pct'),m.get('gross_pnl'),(m.get('reason') or {}).get('rule')])
+                      elif m['event']=='external_position_closed':
+                          logs.append([t,None,'external',None,m.get('previous_qty')])
+                  except (ValueError, KeyError, IndexError, TypeError):
+                      continue
+              return logs
+
+          async def collect():
+              env=Environment.read()
+              assert env.mode == 'live'
+              async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10,connect=4)) as session:
+                  ex=Bitget(session,env)
+                  await ex.sync_clock()
+                  positions=await scan(ex,'/position/history-position',['list'],'positionId')
+                  data['positions']=[{k:v for k,v in row.items() if k in
+                      ('ctime','utime','uTime','cTime','holdSide','openAvgPrice','closeAvgPrice','openTotalPos','closeTotalPos','openFee','closeFee','totalFunding','pnl','netProfit')} for row in positions]
+                  fills=await scan(ex,'/order/fill-history',['fillList'],'tradeId')
+                  if len(fills)<2*len(positions) or not fills or data['errors']:
+                      fallback=await scan(ex,'/order/fills',['fillList'],'tradeId')
+                      fills=list({r['tradeId']:r for r in fills+fallback}.values())
+                  groups={}
+                  for r in sorted(fills,key=lambda f:(int(f['cTime']),int(f['tradeId']))):
+                      oid=label(r['orderId'])
+                      v=groups.setdefault(oid,[int(r['cTime']),oid,r.get('side'),r.get('tradeSide'),D(0),D(0),D(0),D(0),0])
+                      v[4]+=D(r['baseVolume'])
+                      v[5]+=D(r.get('quoteVolume') or D(r['baseVolume'])*D(r['price']))
+                      v[6]+=D(r.get('profit') or '0')
+                      for fee in r.get('feeDetail') or []:
+                          if fee.get('feeCoin')=='USDT':
+                              v[7]+=D(fee.get('totalFee') or '0')
+                          else:
+                              data['errors'].append(['other fee',oid])
+                      v[8]+=1
+                  data['groups']=list(groups.values())
+                  if len(groups)<2*len(positions) or not fills or data['errors']:
+                      orders=await scan(ex,'/order/orders-history',['entrustedList','orderList'],'orderId')
+                      data['orders']=[[r.get('uTime'),label(r['orderId']),r.get('side'),r.get('tradeSide'),r.get('baseVolume'),r.get('priceAvg'),r.get('totalProfits'),r.get('fee')] for r in orders if D(r.get('baseVolume') or '0')>0]
+
+          data['logs']=journal()
+          try:
+              asyncio.run(collect())
+          except Exception as exc:
+              data['errors'].append(['collect',type(exc).__name__])
+          print(json.dumps(data,default=str,separators=(',',':')))
+          PYTHON
+          release=$(sudo -n systemctl show scalping.service --property=WorkingDirectory --value)
+          case "$release" in
+            "$HOME"/scalping/releases/*) ;;
+            *) exit 1 ;;
+          esac
+          test -x "$release/.venv/bin/python"
+          sudo -n journalctl -u scalping.service --since="2026-11-30 15:00:00 UTC" \
+             -g 'trade_event .*"(order_filled|external_position_closed)"' -q -o json \
+             --no-pager --output-fields=__REALTIME_TIMESTAMP,MESSAGE > "$scratch/events" || true
+          sudo -n systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
+            --property="WorkingDirectory=$release" --property="EnvironmentFile=$HOME/scalping/.env" \
+            "$release/.venv/bin/python" -B -c "$(cat "$scratch/read.py")" \
+            < "$scratch/events" > "$scratch/read.json" 2> "$scratch/error"
+          test -s "$scratch/read.json"
+          gzip -9c "$scratch/read.json" | openssl cms -encrypt -binary -aes-256-cbc -outform DER -out "$scratch/out.cms" "$scratch/cert.pem"
+          echo 'BEGIN_SEALED_REPORT'
+          base64 -w 192 "$scratch/out.cms"
+          echo 'END_SEALED_REPORT'
+          REMOTE_AUDIT
