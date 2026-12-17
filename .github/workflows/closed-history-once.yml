@@ -1,4 +1,4 @@
-name: Read closed BTCUSDT history once
+name: Read closed trades cross-check once
 on:
   push:
     branches: [ops/closed-history-20261217]
@@ -9,11 +9,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   audit:
-    if: github.repository == 'dhkang9503/scalping' && github.event.before == 'd339eda60347d360400c5a010e7e9b4ab93d6af9' && github.run_attempt == '1'
+    if: github.repository == 'dhkang9503/scalping' && github.event.before == '6b8957868f389266d048ba9e04de00c5540b3293' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Read exchange history and service journal
+      - name: Check remaining contracts in exchange history
         shell: bash
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
@@ -67,7 +67,7 @@ jobs:
           from scalper.settings import Environment
 
           START = 1796050800000
-          END = min(int(time.time()*1000), 1797519599999)
+          END = 1797475390200
           data = {'start': START, 'end': END, 'errors': []}
           labels = {}
           def label(oid):
@@ -79,7 +79,7 @@ jobs:
                   b = min(END, a+5*86400000-1)
                   cursor = None
                   for i in range(25):
-                      params = dict(MARKET, startTime=str(a), endTime=str(b), limit='100')
+                      params = dict(productType="USDT-FUTURES", startTime=str(a), endTime=str(b), limit='100')
                       if cursor:
                           params['idLessThan'] = cursor
                       for attempt in range(2):
@@ -98,7 +98,7 @@ jobs:
                           data['errors'].append([endpoint,a,i,'missing rows'])
                           break
                       for r in rows:
-                          if r.get('symbol') == 'BTCUSDT' and r.get('marginCoin','USDT')=='USDT':
+                          if r.get('symbol') != 'BTCUSDT' and r.get('marginCoin','USDT')=='USDT':
                               by_id[r[key]]=r
                       if len(rows)<100:
                           break
@@ -109,22 +109,6 @@ jobs:
                       cursor=nxt
               return list(by_id.values())
 
-          def journal():
-              logs=[]
-              for line in sys.stdin:
-                  try:
-                      ev=json.loads(line)
-                      m=json.loads(ev['MESSAGE'].split('trade_event ',1)[1])
-                      t=int(ev['__REALTIME_TIMESTAMP'])//1000
-                      if m.get('symbol','BTCUSDT')!='BTCUSDT' or not START<=t<=END:continue
-                      if m['event']=='order_filled' and D(m['price'])>0:
-                          logs.append([t,label(m.get('order_id')),m['action'],m['side'],m['filled_qty'],m['price'],m.get('remaining_qty'),m.get('remaining_pct'),m.get('gross_pnl'),(m.get('reason') or {}).get('rule')])
-                      elif m['event']=='external_position_closed':
-                          logs.append([t,None,'external',None,m.get('previous_qty')])
-                  except (ValueError, KeyError, IndexError, TypeError):
-                      continue
-              return logs
-
           async def collect():
               env=Environment.read()
               assert env.mode == 'live'
@@ -133,7 +117,7 @@ jobs:
                   await ex.sync_clock()
                   positions=await scan(ex,'/position/history-position',['list'],'positionId')
                   data['positions']=[{k:v for k,v in row.items() if k in
-                      ('ctime','utime','uTime','cTime','holdSide','openAvgPrice','closeAvgPrice','openTotalPos','closeTotalPos','openFee','closeFee','totalFunding','pnl','netProfit')} for row in positions]
+                      ('symbol','ctime','utime','uTime','cTime','holdSide','openAvgPrice','closeAvgPrice','openTotalPos','closeTotalPos','openFee','closeFee','totalFunding','pnl','netProfit')} for row in positions]
                   fills=await scan(ex,'/order/fill-history',['fillList'],'tradeId')
                   if len(fills)<2*len(positions) or not fills or data['errors']:
                       fallback=await scan(ex,'/order/fills',['fillList'],'tradeId')
@@ -141,7 +125,7 @@ jobs:
                   groups={}
                   for r in sorted(fills,key=lambda f:(int(f['cTime']),int(f['tradeId']))):
                       oid=label(r['orderId'])
-                      v=groups.setdefault(oid,[int(r['cTime']),oid,r.get('side'),r.get('tradeSide'),D(0),D(0),D(0),D(0),0])
+                      v=groups.setdefault(oid,[int(r['cTime']),oid,r.get('side'),r.get('tradeSide'),D(0),D(0),D(0),D(0),0,r.get('symbol')])
                       v[4]+=D(r['baseVolume'])
                       v[5]+=D(r.get('quoteVolume') or D(r['baseVolume'])*D(r['price']))
                       v[6]+=D(r.get('profit') or '0')
@@ -152,16 +136,15 @@ jobs:
                               data['errors'].append(['other fee',oid])
                       v[8]+=1
                   data['groups']=list(groups.values())
-                  if len(groups)<2*len(positions) or not fills or data['errors']:
-                      orders=await scan(ex,'/order/orders-history',['entrustedList','orderList'],'orderId')
-                      data['orders']=[[r.get('uTime'),label(r['orderId']),r.get('side'),r.get('tradeSide'),r.get('baseVolume'),r.get('priceAvg'),r.get('totalProfits'),r.get('fee')] for r in orders if D(r.get('baseVolume') or '0')>0]
+                  orders=await scan(ex,'/order/orders-history',['entrustedList','orderList'],'orderId')
+                  data['orders']=[[r.get('uTime'),label(r['orderId']),r.get('side'),r.get('tradeSide'),r.get('baseVolume'),r.get('priceAvg'),r.get('totalProfits'),r.get('fee'),r.get('leverage'),r.get('symbol'),r.get('orderSource')] for r in orders if D(r.get('baseVolume') or '0')>0]
 
-          data['logs']=journal()
           try:
               asyncio.run(collect())
           except Exception as exc:
               data['errors'].append(['collect',type(exc).__name__])
           print(json.dumps(data,default=str,separators=(',',':')))
+
           PYTHON
           release=$(sudo -n systemctl show scalping.service --property=WorkingDirectory --value)
           case "$release" in
@@ -169,13 +152,10 @@ jobs:
             *) exit 1 ;;
           esac
           test -x "$release/.venv/bin/python"
-          sudo -n journalctl -u scalping.service --since="2026-11-30 15:00:00 UTC" \
-             -g 'trade_event .*"(order_filled|external_position_closed)"' -q -o json \
-             --no-pager --output-fields=__REALTIME_TIMESTAMP,MESSAGE > "$scratch/events" || true
           sudo -n systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
             --property="WorkingDirectory=$release" --property="EnvironmentFile=$HOME/scalping/.env" \
             "$release/.venv/bin/python" -B -c "$(cat "$scratch/read.py")" \
-            < "$scratch/events" > "$scratch/read.json" 2> "$scratch/error"
+            < /dev/null > "$scratch/read.json" 2> "$scratch/error"
           test -s "$scratch/read.json"
           gzip -9c "$scratch/read.json" | openssl cms -encrypt -binary -aes-256-cbc -outform DER -out "$scratch/out.cms" "$scratch/cert.pem"
           echo 'BEGIN_SEALED_REPORT'
