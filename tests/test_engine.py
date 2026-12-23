@@ -288,7 +288,135 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("profit", self.engine.orders)
         self.assertEqual(self.engine.orders["stop"].id, stop_id)
 
+    async def test_reentry_command_validation_and_snapshot(self):
+        command = self.engine.handle_command
+        self.assertIn("즉시 재진입 0회", await command("/settings"))
+        for invalid in ("-1", "1.5", "4", "NaN", "on"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "max_reentries"):
+                await command("/set max_reentries " + invalid)
+        self.assertEqual(self.engine.settings.max_reentries, 0)
+        await command("/set max_reentries 2")
+        await self.max_position()
+        self.assertIn("다음", await command("/set max_reentries 0"))
+        restored = Engine(self.exchange, self.store, self.alerts.append)
+        self.assertIn("2회 → 0회 · 다음 타점부터", await restored.handle_command("/settings"))
+        self.assertEqual(restored.config.max_reentries, 2)
+        self.assertEqual(restored.settings.max_reentries, 0)
+        for attempt in range(3):
+            self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
+            await self.engine.reconcile()
+            await self.engine.reconcile()
+            if attempt < 2:
+                self.assertEqual(self.engine.trade.retries, attempt + 1)
+        self.assertIsNone(self.engine.trade)
+        self.assertEqual(self.engine.config.max_reentries, 0)
+        self.assertEqual(len(self.exchange.market_calls), 7)
+
+    async def test_default_stop_waits_for_fresh_signal_at_new_wallet_base_after_restart(self):
+        await self.engine.handle_command("/set profit_boost on")
+        self.engine.profit_boost_round = 1
+        self.engine.profit_boost_pnl = "1"
+        await self.max_position()
+        self.assertEqual(self.exchange.market_calls[0], ("SELL", D(".007"), False))
+        stop = self.engine.orders["stop"]
+        self.exchange.fill(stop, stop.qty, D(0), stop.price, "-80")
+        stop_minute = self.minute + 6 * 60_000
+        self.exchange.orders[stop.id + "_child"]["updateTime"] = str(stop_minute + 59999)
+        with self.assertLogs("scalper.engine", "INFO") as logs:
+            await self.engine.reconcile()
+            await self.engine.reconcile()
+        self.assertIn('"reason": "reentry_disabled"', " ".join(logs.output))
+        self.assertNotIn("reentry_scheduled", " ".join(logs.output))
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(self.engine.profit_boost_round, 0)
+        self.assertEqual(self.engine.consumed, stop_minute)
+
+        self.engine = Engine(self.exchange, self.store, self.alerts.append)
+        self.engine.user_online = self.engine.validated = self.engine.signal_online = True
+        self.engine.ask = self.engine.bid = D(100000)
+        self.engine.book_at = time.monotonic()
+        self.exchange.balance = AsyncMock(return_value=(D(900), D(900)))
+        await self.engine.reconcile()
+        await self.candle(6)
+        await self.candle(7, volume=1999)
+        self.assertEqual(len(self.exchange.market_calls), 5)
+        # A new bearish candle signals a long, independently of the stopped short.
+        signal = Candle(stop_minute + 60_000, D(100100), D(100100), D(99900), D(100000), D(2000))
+        await self.feed_candle(signal)
+        await self.engine.reconcile()
+        await self.feed_candle(signal)
+        self.assertEqual(len(self.exchange.market_calls), 6)
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".005"), False))
+        self.assertEqual(self.engine.trade.phase, "rotation")
+        self.assertEqual(self.engine.trade.loss, "0")
+        self.assertEqual(self.engine.trade.retries, 0)
+        self.assertEqual(self.engine.trade.adds, 0)
+        self.assertFalse(self.engine.orders)
+
+    async def test_market_stop_after_crossed_trigger_uses_same_zero_limit(self):
+        await self.engine.handle_command("/set stop_kind market")
+        submit = self.exchange.submit_working
+
+        async def crossed(order):
+            if order.kind == "stop_market":
+                raise ExchangeError(400, "stop_crossed", "Already triggered", trigger_crossed=True)
+            await submit(order)
+
+        self.exchange.submit_working = crossed
+        self.exchange.market_exit_pnl = D("-80")
+        for offset in range(5):
+            await self.candle(offset)
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".08"), True))
+        self.assertEqual(len(self.exchange.market_calls), 6)
+        self.minute = self.engine.consumed
+        await self.candle()
+        self.assertIsNone(self.engine.trade)
+        await self.candle(1)
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".006"), False))
+
+    async def test_partial_stop_keeps_protection_until_flat(self):
+        await self.max_position()
+        stop = self.engine.orders["stop"]
+        self.exchange.fill(stop, D(".03"), D("-.05"), stop.price, "-30")
+        self.exchange.orders[stop.id + "_child"]["status"] = "CANCELED"
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.orders["stop"].qty, D(".05"))
+        self.assertIsNotNone(self.engine.trade)
+        self.assertEqual(self.engine.trade.phase, "rotation")
+        remaining = self.engine.orders["stop"]
+        self.exchange.fill(remaining, D(".05"), D(0), remaining.price, "-50")
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(len(self.exchange.market_calls), 5)
+
+    async def test_upgrade_does_not_send_queued_legacy_reentry(self):
+        await self.engine.handle_command("/set max_reentries 3")
+        await self.max_position()
+        self.engine.book_at = 0
+        self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
+        await self.engine.reconcile()
+        state = self.store.load("engine")
+        self.assertEqual(state["trade"]["phase"], "reenter")
+        del state["settings"]["max_reentries"]
+        del state["trade"]["settings"]["max_reentries"]
+        self.store.save("engine", state)
+        restarted = Engine(self.exchange, self.store, self.alerts.append)
+        restarted.user_online = restarted.validated = True
+        restarted.ask = restarted.bid = D(100000)
+        restarted.book_at = time.monotonic()
+        await restarted.reconcile()
+        await restarted.reenter()
+        self.assertIsNone(restarted.trade)
+        self.assertEqual(len(self.exchange.market_calls), 5)
+        self.assertEqual(restarted.settings.max_reentries, 0)
+
     async def test_recovery_trims_to_one_percent_and_resumes_rotation(self):
+        await self.engine.handle_command("/set max_reentries 1")
         await self.max_position()
         alert_count = len(self.alerts)
         self.exchange.fill(self.engine.orders["stop"], D(".08"), D(0), D(101000), "-80")
@@ -318,6 +446,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.trade.adds, 2)
 
     async def test_fourth_full_stop_ends_trade(self):
+        await self.engine.handle_command("/set max_reentries 3")
         await self.engine.handle_command("/set profit_boost on")
         self.engine.profit_boost_round = 2
         self.engine.profit_boost_pnl = "-1"
@@ -578,6 +707,11 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stop.qty, D(".08"))
         await self.engine.reconcile()
         self.assertEqual(self.engine.orders["stop"].id, stop.id)
+        self.exchange.fill(stop, stop.qty, D(0), stop.price, "-80")
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(len(self.exchange.market_calls), 5)
 
     async def test_manual_close_cancels_linked_orders_without_reentry(self):
         await self.max_position()

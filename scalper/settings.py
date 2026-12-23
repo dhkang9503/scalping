@@ -24,12 +24,18 @@ class Settings:
     stop_roe: Decimal = D("-100")
     slippage_bps: Decimal = D("2")
     stop_kind: str = "limit"
+    max_reentries: int = 0
 
     def update(self, changes):
         parsed = {}
         for key, raw in changes.items():
             if key not in self.__dataclass_fields__:
                 raise ValueError(f"설정 키 없음: {key}")
+            if key == "max_reentries":
+                if str(raw) not in {"0", "1", "2", "3"}:
+                    raise ValueError("max_reentries는 0~3 사이의 정수로 입력해")
+                parsed[key] = int(raw)
+                continue
             if key == "stop_kind":
                 if raw not in {"limit", "market"}:
                     raise ValueError("stop_kind는 limit 또는 market")

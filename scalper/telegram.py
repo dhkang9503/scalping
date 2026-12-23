@@ -22,7 +22,7 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 <code>/help</code> — 명령어 목록 보기
 
 🎛️ <b>매매 모드</b>
-<code>/mode auto</code> — 진입부터 재진입까지 자동
+<code>/mode auto</code> — 설정에 따라 진입·물타기·청산 자동
 <code>/mode entry_only</code> — 최초 진입만 자동, 청산은 직접. 기존 보호 손절 유지
 
 📊 <b>진입과 비중</b>
@@ -42,6 +42,7 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 <code>/set runner_extra_roe 10</code> — 멘징 후 잔량의 추가 익절 목표 +10%p
 <code>/set stop_roe -100</code> — 손절 −100% ROE
 <code>/set stop_kind limit</code> — 지정가 손절. 시장가는 <code>market</code>
+<code>/set max_reentries 0</code> — 손절 후 즉시 재진입 0~3회. 기본 0회면 손절 체결 봉을 건너뛰고 새 신호에 첫 비중으로 진입
 <code>/set slippage_bps 2</code> — 멘징 목표가에 반영할 슬리피지 여유 2bp
 
 💡 숫자는 % 기호 없이 입력해. 모드는 보유 중에도 전환할 수 있고, 수치 변경은 진행 중인 타점이 끝난 뒤 다음 신규 진입부터 적용돼.""")
@@ -189,6 +190,7 @@ def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_r
         f"순환매 {display('rotation_roe', '%', signed=True)} ROE\n"
         f"진입 후 고점·저점 괴리율 {display('gap_pct', '%')} · "
         f"손절 {display('stop_roe', '%', signed=True)} ROE {display('stop_kind')}\n"
+        f"손절 후 즉시 재진입 {display('max_reentries', '회')}\n"
         f"멘징 후 {display('recovery_keep_pct', '%')} 유지 · "
         f"추가 목표 {display('runner_extra_roe', '%p', signed=True)} ROE\n"
         f"멘징 슬리피지 여유 {display('slippage_bps', 'bp')}"

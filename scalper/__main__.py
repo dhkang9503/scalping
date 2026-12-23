@@ -40,6 +40,8 @@ async def run(env, store):
         telegram = Telegram(session, env)
         engine = Engine(exchange, store, telegram.notify)
         logging.info("Profit boost setting at startup: %s", "on" if engine.profit_boost_enabled else "off")
+        logging.info("Max reentries at startup: active=%d saved=%d mode=%s",
+                     engine.config.max_reentries, engine.settings.max_reentries, engine.mode)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(engine.run())
             tasks.create_task(engine.timer())

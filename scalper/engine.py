@@ -407,7 +407,7 @@ class Engine:
                 pnl = await self.book_recovery_pnl(report, order.entry)
             self.track_profit_boost_fill(report, order.side)
             if order.role == "stop":
-                self.schedule_reentry_if_flat()
+                self.schedule_reentry_if_flat(report.get("updateTime"))
             elif order.kind == "recovery":
                 self.set_runner_if_sized(report)
             elif order.role == "profit" and self.position.size <= D(trade.base_qty):
@@ -503,18 +503,27 @@ class Engine:
             self.trade.runner_anchor = str(report["avgPrice"])
             self.trade.adds = 1
 
-    def schedule_reentry_if_flat(self):
+    def schedule_reentry_if_flat(self, filled_at=None):
+        if self.position.size:
+            return
         trade = self.trade
-        if (not self.position.size and self.mode == "auto" and trade.retries < 3
-                and D(trade.loss) > 0):
+        limit = self.config.max_reentries
+        if trade.retries >= limit:
+            # Do not reuse a running Binance candle after the final stop, even on restart.
+            timestamp = int(filled_at or 0) or int(time.time() * 1000) + self.exchange.clock_offset
+            self.consumed = max(self.consumed, timestamp // 60_000 * 60_000)
+            trade.phase = "stopped"
+            self.profit_boost_full_stop = True
+            reason = "retry_limit" if limit else "reentry_disabled"
+        elif self.mode == "auto" and D(trade.loss) > 0:
             trade.phase = "reenter"
-            audit("reentry_scheduled", attempt=trade.retries + 1, recovery_loss=trade.loss)
-        elif not self.position.size:
-            reason = "retry_limit" if trade.retries >= 3 else (
-                "manual_exit_mode" if self.mode != "auto" else "no_loss_to_recover"
-            )
-            self.profit_boost_full_stop = reason == "retry_limit"
-            audit("reentry_finished", attempts=trade.retries, reason=reason, recovery_loss=trade.loss)
+            audit("reentry_scheduled", attempt=trade.retries + 1, max_reentries=limit,
+                  recovery_loss=trade.loss)
+            return
+        else:
+            reason = "manual_exit_mode" if self.mode != "auto" else "no_loss_to_recover"
+        audit("reentry_finished", attempts=trade.retries, max_reentries=limit,
+              reason=reason, recovery_loss=trade.loss)
 
     async def reconcile(self):
         if not self.user_online:
@@ -540,6 +549,9 @@ class Engine:
             if not self.position.size:
                 if not await self.cancel_order("profit") or not await self.cancel_order("stop"):
                     return
+                # A legacy snapshot can contain a queued retry without a configured limit.
+                if self.trade.phase == "reenter" and self.trade.retries >= self.config.max_reentries:
+                    self.schedule_reentry_if_flat()
                 if self.trade.phase != "reenter" or self.mode != "auto":
                     if D(self.trade.known_qty):
                         audit("external_position_closed", previous_qty=self.trade.known_qty)
@@ -656,7 +668,7 @@ class Engine:
             if kind == "recovery_exit":
                 self.set_runner_if_sized(report)
             else:
-                self.schedule_reentry_if_flat()
+                self.schedule_reentry_if_flat(report.get("updateTime"))
         if trade and filled:
             self.track_profit_boost_fill(report, pending["side"])
         self.pending = None
@@ -1052,7 +1064,7 @@ class Engine:
         trade = self.trade
         if (not self.can_order or self.mode != "auto" or not trade
                 or trade.phase != "reenter" or self.position.size or self.orders
-                or not self.fresh_quote()):
+                or trade.retries >= self.config.max_reentries or not self.fresh_quote()):
             return
         margin = D(trade.recovery_budget)
         _, available = await self.exchange.balance()

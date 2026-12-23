@@ -87,12 +87,22 @@ sudo -n install -m 644 "$unit_candidate" "$unit_path"
 sudo -n systemctl daemon-reload
 if sudo -n systemctl restart "$service" && sudo -n systemctl is-active --quiet "$service"; then
     sudo -n systemctl enable "$service"
-    sudo -n systemctl show "$service" --property=ActiveState,SubState,MainPID --no-pager
     invocation=$(sudo -n systemctl show "$service" --property=InvocationID --value)
+    # Include the first periodic sync in the check. Only publish safe startup lines and counts.
+    sleep 16
+    sudo -n systemctl show "$service" --property=ActiveState,SubState,MainPID,NRestarts --no-pager
     if [[ -n "$invocation" ]]; then
         sudo -n journalctl -u "$service" "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat |
-            grep -E ' (Binance signal and Bitget market/account streams are ready|Profit boost setting at startup: (on|off))$' || true
+            awk '
+                / (Binance signal and Bitget market\/account streams are ready|Profit boost setting at startup: (on|off))$/ { print }
+                / Max reentries at startup: active=[0-9]+ saved=[0-9]+ mode=(auto|entry_only)$/ { print }
+                / WARNING / { warnings++ }
+                / (ERROR|CRITICAL) |Traceback \(most recent call last\)/ { errors++ }
+                END { printf "Startup warnings=%d errors=%d\n", warnings, errors }
+            '
+        [[ $(sudo -n systemctl show "$service" --property=InvocationID --value) == "$invocation" ]]
     fi
+    sudo -n systemctl is-active --quiet "$service"
     exit 0
 fi
 
