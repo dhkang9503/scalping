@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from scalper.__main__ import import_binance_settings, main, notify_when_ready
 from scalper.exchange import ExchangeError
 from scalper.engine import Engine
-from scalper.settings import Store
+from scalper.settings import Settings, Store
 from scalper.strategy import Candle, D, LEVERAGE, Position, down, up, recovery_price
 
 
@@ -94,7 +94,7 @@ class Exchange:
         self.pos = Position(remaining, self.pos.entry if remaining else D(0))
 
 
-class EngineTests(unittest.IsolatedAsyncioTestCase):
+class EngineFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -117,6 +117,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         t = self.minute + offset * 60_000
         await self.feed_candle(Candle(t, D(99900), D(high), D(99800), D(100000), D(volume)))
         await self.engine.reconcile()
+
+
+class EngineTests(EngineFixture):
+    def setUp(self):
+        super().setUp()
+        # Retain the original four-add scenario for the legacy regression suite.
+        self.engine.settings = Settings.restore({}, active=True)
 
     async def max_position(self):
         for i in range(5):
@@ -172,7 +179,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         reply = await self.engine.handle_command("/help")
         self.assertIn("BTCUSDT 봇 도움말", reply)
         self.assertIn("<code>/status</code>", reply)
-        self.assertIn("<code>/set weights 0.6 8 1</code>", reply)
+        self.assertIn("<code>/set weights 0.3 10 1</code>", reply)
         for name in original.dump():
             self.assertIn(f"<code>/set {name} ", reply)
         self.assertEqual(self.engine.settings, original)
@@ -784,3 +791,245 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 with patch("sys.argv", ["scalper", flag, "testnet"]):
                     with self.assertRaisesRegex(SystemExit, "환경 불일치"):
                         main()
+
+
+class HybridStopTests(EngineFixture):
+    async def full_short(self):
+        for i in range(6):
+            await self.candle(i)
+            self.assertEqual(self.exchange.pos.size, D(".003") * 2 ** i)
+            self.assertEqual("stop" in self.engine.orders, i == 5)
+        stop = self.engine.orders["stop"]
+        self.assertEqual(stop.qty, D(".096"))
+        self.assertEqual(stop.price, D(101000))
+        self.assertEqual(stop.kind, "stop_limit")
+        self.assertIn("5/5회 체결", self.alerts[-1])
+        return stop
+
+    async def tick(self, price):
+        await self.engine.on_book(D(price), D(price), int(time.time() * 1000))
+        await self.engine.check_position()
+
+    async def test_five_doublings_then_market_at_exact_boundary(self):
+        await self.full_short()
+        await self.candle(6)
+        await self.tick("101049.9")
+        self.assertEqual(len(self.exchange.market_calls), 6)
+        await self.tick(101050)
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".096"), True))
+        self.assertIn("시장가 손절 체결", self.alerts[-1])
+        self.assertIn("−105% ROE", self.alerts[-1])
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(len(self.exchange.market_calls), 7)
+
+    async def test_same_roe_is_an_add_before_limit(self):
+        await self.candle()
+        await self.tick("101049.9")
+        self.assertEqual(self.engine.trade.adds, 0)
+        await self.tick(101050)
+        self.assertEqual(self.engine.trade.adds, 1)
+        self.assertFalse(self.exchange.market_calls[-1][2])
+        self.assertFalse(self.engine.trade.market_stop)
+        self.assertNotIn("stop", self.engine.orders)
+
+    async def test_limit_first_no_second_close(self):
+        stop = await self.full_short()
+        self.exchange.fill(stop, stop.qty, D(0), stop.price, "-96")
+        await self.tick(101055)
+        await self.engine.reconcile()
+        self.assertEqual(len(self.exchange.market_calls), 6)
+        self.assertIsNone(self.engine.trade)
+        self.assertIn("지정가 손절 체결", self.alerts[-1])
+        self.assertIn("−100% ROE", self.alerts[-1])
+
+    async def test_limit_partial_and_reduce_only_remainder(self):
+        stop = await self.full_short()
+        self.exchange.fill(stop, D(".045"), D("-.051"), stop.price, "-45")
+        self.exchange.orders[stop.id + "_child"]["status"] = "PARTIALLY_FILLED"
+        await self.tick(101050)
+        await self.engine.reconcile()
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".051"), True))
+        self.assertIsNone(self.engine.trade)
+        self.assertFalse(self.engine.orders)
+        self.assertEqual(sum("지정가 손절 부분 체결" in a for a in self.alerts), 1)
+        self.assertEqual(sum("시장가 손절 체결" in a for a in self.alerts), 1)
+        self.assertIn("0.045 BTC", self.alerts[-1])
+
+    async def test_crossed_plan_resting_limit_also_has_fallback(self):
+        submit = self.exchange.submit_working
+
+        async def crossed(order):
+            if order.kind == "stop_limit":
+                raise ExchangeError(400, "stop_crossed", "trigger crossed", trigger_crossed=True)
+            return await submit(order)
+
+        self.exchange.submit_working = crossed
+        for i in range(6):
+            await self.candle(i)
+        self.assertEqual(self.engine.orders["stop"].kind, "stop_triggered_limit")
+        await self.tick(101060)
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertIn("시장가 손절 체결", self.alerts[-1])
+
+    async def test_lost_ack_persists_and_no_duplicate_after_restart(self):
+        await self.full_short()
+        submit = self.exchange.submit_market
+
+        async def lost(*args):
+            await submit(*args)
+            raise asyncio.TimeoutError()
+
+        self.exchange.submit_market = lost
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.tick(101061)
+        await self.tick(101071)
+        restarted = Engine(self.exchange, self.store, self.alerts.append)
+        restarted.validated = restarted.user_online = True
+        self.assertIsNotNone(restarted.pending)
+        await restarted.reconcile()
+        self.assertIsNone(restarted.pending)
+        self.assertIsNone(restarted.trade)
+        self.assertEqual(len(self.exchange.market_calls), 7)
+        self.assertEqual(sum("시장가 손절" in a for a in self.alerts), 1)
+
+    async def test_market_rejected_is_not_a_fill_retry_after_rebound(self):
+        await self.full_short()
+        original = self.exchange.submit_market
+        self.exchange.submit_market = AsyncMock(side_effect=ExchangeError(400, "rejected", "reject"))
+        with self.assertRaises(ExchangeError):
+            await self.tick(101060)
+        self.assertNotIn("손절", self.alerts[-1])
+        self.assertIsNone(self.engine.pending)
+        self.exchange.submit_market = original
+        restarted = Engine(self.exchange, self.store, self.alerts.append)
+        restarted.validated = restarted.user_online = True
+        await restarted.on_book(D(100000), D(100001), int(time.time() * 1000))
+        await restarted.reconcile()
+        await restarted.reconcile()
+        self.assertIsNone(restarted.trade)
+        self.assertIn("시장가 손절 체결", self.alerts[-1])
+
+    async def test_competing_fills_between_position_read_and_market_ack(self):
+        stop = await self.full_short()
+        submit = self.exchange.submit_market
+
+        async def race(oid, side, qty, reduce):
+            self.exchange.fill(stop, D(".046"), D("-.05"), stop.price, "-46")
+            self.exchange.orders[stop.id + "_child"]["status"] = "CANCELED"
+            return await submit(oid, side, D(".05"), reduce)
+
+        self.exchange.submit_market = race
+        await self.tick(101050)
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.pending)
+        self.assertIsNone(self.engine.trade)
+        self.assertIn("지정가 손절", self.alerts[-1])
+        self.assertIn("시장가 손절", self.alerts[-2])
+        self.assertEqual(len(self.exchange.market_calls), 7)
+
+    async def test_limit_wins_after_market_request_without_ack(self):
+        stop = await self.full_short()
+
+        async def race(*args):
+            self.exchange.fill(stop, stop.qty, D(0), stop.price, "-96")
+            raise asyncio.TimeoutError()
+
+        self.exchange.submit_market = AsyncMock(side_effect=race)
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.tick(101050)
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+        self.assertIsNone(self.engine.pending)
+        self.assertIn("지정가 손절", self.alerts[-1])
+        self.assertFalse(any("시장가 손절" in a for a in self.alerts))
+
+    async def test_uncertain_order_waits_for_open_order_and_position_check(self):
+        await self.full_short()
+        submit = self.exchange.submit_market
+        self.exchange.submit_market = AsyncMock(side_effect=asyncio.TimeoutError())
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.tick(101050)
+        self.exchange.submit_market = submit
+        self.engine.pending["created"] -= 31
+        self.exchange.open_bot_orders = AsyncMock(side_effect=[{self.engine.pending["id"]}, set()])
+        await self.engine.reconcile()
+        self.assertEqual(len(self.exchange.market_calls), 6)
+        await self.engine.reconcile()
+        await self.engine.reconcile()
+        self.assertEqual(len(self.exchange.market_calls), 7)
+        self.assertIsNone(self.engine.trade)
+
+    async def test_fifth_fill_beyond_both_stops_closes_without_waiting_for_plan(self):
+        for i in range(5):
+            await self.candle(i)
+        await self.feed_candle(Candle(self.minute * 6, D(99900), D(100100), D(99800), D(100000), D(2000)))
+        self.engine.bid = self.engine.ask = D(101100)
+        self.exchange.lookup = AsyncMock(side_effect=AssertionError("no blocking plan lookup"))
+        await self.engine.reconcile()
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".096"), True))
+        self.assertIn("시장가 손절 체결", self.alerts[-1])
+
+    async def test_partial_market_only_retries_outstanding_quantity(self):
+        await self.full_short()
+        submit = self.exchange.submit_market
+
+        async def partial(oid, side, qty, reduce):
+            report = await submit(oid, side, D(".04"), reduce)
+            report["status"] = "CANCELED"
+            return report
+
+        self.exchange.submit_market = partial
+        await self.tick(101050)
+        self.assertIn("시장가 손절 부분 체결", self.alerts[-1])
+        self.exchange.submit_market = submit
+        await self.tick(100900)
+        self.assertEqual(self.exchange.market_calls[-1], ("BUY", D(".056"), True))
+        await self.engine.reconcile()
+        self.assertIsNone(self.engine.trade)
+
+    async def test_zero_add_long_and_transient_breach(self):
+        await self.engine.handle_command("/set max_adds 0")
+        await self.feed_candle(Candle(self.minute, D(100100), D(100200), D(99900), D(100000), D(2000)))
+        await self.engine.reconcile()
+        self.assertEqual(self.engine.orders["stop"].price, D(99000))
+        await self.tick("98950.1")
+        self.assertEqual(len(self.exchange.market_calls), 1)
+        now = int(time.time() * 1000)
+        await self.engine.on_book(D(98950), D(98951), now)
+        await self.engine.on_book(D(99000), D(99001), now)
+        await self.engine.check_position()
+        self.assertEqual(self.exchange.market_calls[-1], ("SELL", D(".003"), True))
+
+    async def test_settings_command_is_scoped_and_persistent(self):
+        await self.candle()
+        for raw in ("-1", "2.5", "11", "NaN", "on"):
+            with self.assertRaises(ValueError):
+                await self.engine.handle_command("/set max_adds " + raw)
+        with self.assertRaises(ValueError):
+            await self.engine.handle_command("/set market_stop_roe -100")
+        await self.engine.handle_command("/set max_adds 3")
+        restored = Engine(self.exchange, self.store, self.alerts.append)
+        self.assertEqual(restored.config.max_adds, 5)
+        self.assertEqual(restored.settings.max_adds, 3)
+        self.assertEqual(restored.settings.margin_cap_pct, D("2.4"))
+        status = await restored.handle_command("/settings")
+        self.assertIn("5회 → 3회 · 다음 타점부터", status)
+        self.assertIn("잔량 시장가 −105%", status)
+
+    async def test_live_upgrade_migrates_only_next_cycle_once(self):
+        legacy = Settings.restore({"first_roe": "45", "rotation_roe": "13", "max_margin_pct": "10",
+                                   "add_loss_roe": "-80"}, active=True)
+        self.engine.settings = legacy
+        await self.candle()
+        saved = self.store.load("engine")
+        for cfg in (saved["settings"], saved["trade"]["settings"]):
+            del cfg["max_adds"], cfg["market_stop_roe"]
+        self.store.save("engine", saved)
+        restored = Engine(self.exchange, self.store, self.alerts.append)
+        self.assertEqual(restored.config, legacy)
+        self.assertEqual(restored.settings, Settings(first_roe=D(45), rotation_roe=D(13)))
+        await restored.handle_command("/set entry_pct 0.25")
+        self.assertEqual(Engine(self.exchange, self.store, self.alerts.append).settings.entry_pct, D(".25"))

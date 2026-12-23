@@ -15,7 +15,7 @@ from .binance import stream_signals
 from .bitget import Bitget
 from .engine import Engine
 from .exchange import ExchangeError
-from .settings import Environment, Store
+from .settings import Environment, Settings, Store
 from .strategy import LEVERAGE
 from .telegram import Telegram
 
@@ -42,6 +42,10 @@ async def run(env, store):
         logging.info("Profit boost setting at startup: %s", "on" if engine.profit_boost_enabled else "off")
         logging.info("Max reentries at startup: active=%d saved=%d mode=%s",
                      engine.config.max_reentries, engine.settings.max_reentries, engine.mode)
+        for label, cfg in (("active", engine.config), ("saved", engine.settings)):
+            logging.info("Strategy %s entry=%s adds=%d add_roe=%s cap=%s stop=%s primary=%s fallback=%s",
+                         label, cfg.entry_pct, cfg.max_adds, cfg.add_loss_roe, cfg.margin_cap_pct,
+                         cfg.stop_kind, cfg.stop_roe, cfg.market_stop_roe)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(engine.run())
             tasks.create_task(engine.timer())
@@ -61,6 +65,20 @@ async def check_credentials(env):
         telegram = Telegram(session, env)
         try:
             leverage = await exchange.initialize()
+            position = await exchange.position()
+            settings = {}
+            if env.state_path.is_file():
+                with closing(sqlite3.connect(env.state_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    row = db.execute("SELECT value FROM state WHERE key='engine'").fetchone()
+                if row:
+                    settings = json.loads(row[0])
+            Settings.restore(settings.get("settings", {}))
+            if settings.get("trade"):
+                Settings.restore(settings["trade"]["settings"], active=True)
+            if position.size and not settings.get("trade"):
+                raise ValueError("활성 포지션과 저장된 봇 상태를 확인해")
+            print("Preflight strategy validated. Active cycle preserved." if settings.get("trade")
+                  else "Preflight strategy validated. No active cycle.")
         except (ExchangeError, ValueError) as exc:
             raise SystemExit(str(exc)) from None
         except (aiohttp.ClientError, TimeoutError) as exc:

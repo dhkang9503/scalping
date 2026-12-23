@@ -27,10 +27,11 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 
 📊 <b>진입과 비중</b>
 <code>/set volume 2000</code> — 1분봉 거래량 기준 2,000 BTC
-<code>/set add_loss_roe -90</code> — 보유 중 손실 ROE −90% 이하에서 물타기
-<code>/set entry_pct 0.6</code> — 첫 진입 증거금 0.6%
-<code>/set weights 0.6 8 1</code> — 첫 비중 0.6%, 최대 8%, 멘징 후 잔량 1%를 한 번에 변경
-<code>/set max_margin_pct 8</code> — 최대 비중 8%
+<code>/set add_loss_roe -105</code> — 손실 ROE −105% 이하에서 물타기
+<code>/set max_adds 5</code> — 최대 물타기 횟수 0~10회. 0이면 물타기 없이 첫 진입부터 손절 적용
+<code>/set entry_pct 0.3</code> — 첫 진입 증거금 0.3%
+<code>/set weights 0.3 10 1</code> — 첫 비중 0.3%, 상한 10%, 멘징 후 잔량 1%를 한 번에 변경
+<code>/set max_margin_pct 10</code> — 최대 비중 상한 10%
 <code>/set recovery_keep_pct 1</code> — 멘징 후 남길 비중 1%
 <code>/set profit_boost on</code> / <code>/set profit_boost off</code> — 직전 순이익을 다음 첫 진입 증거금에 최대 3회 반영
 순손익이 0 이하면 기본 비중으로 진입. 3회 완료 또는 완전손절 시 기본 비중으로 초기화.
@@ -41,7 +42,8 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 <code>/set gap_pct 0.4</code> — 진입 후 고점·저점 대비 평단 괴리율 0.4%
 <code>/set runner_extra_roe 10</code> — 멘징 후 잔량의 추가 익절 목표 +10%p
 <code>/set stop_roe -100</code> — 손절 −100% ROE
-<code>/set stop_kind limit</code> — 지정가 손절. 시장가는 <code>market</code>
+<code>/set stop_kind limit_market</code> — 지정가 후 잔량 시장가. 단독은 <code>limit</code> 또는 <code>market</code>
+<code>/set market_stop_roe -105</code> — 최대 물타기 또는 비중 한도 도달 후 잔량 시장가 손절 기준
 <code>/set max_reentries 0</code> — 손절 후 즉시 재진입 0~3회. 기본 0회면 손절 체결 봉을 건너뛰고 새 신호에 첫 비중으로 진입
 <code>/set slippage_bps 2</code> — 멘징 목표가에 반영할 슬리피지 여유 2bp
 
@@ -66,7 +68,7 @@ def fill_alert(event):
     target = reason.get("target_roe", D(0))
     roe = f"{D(target):+f}".replace("-", "−")
     if action == "add":
-        title = f"➕ 물타기 {event['adds']}/4회 체결"
+        title = f"➕ 물타기 {event['adds']}/{event['max_adds']}회 체결"
         detail = "📊 반대 방향 1분봉 거래량 조건 충족"
         if reason.get("rule") == "loss_roe":
             observed = f"{D(reason['observed_roe']):.1f}".replace("-", "−")
@@ -84,9 +86,11 @@ def fill_alert(event):
         if event["recovery_pnl"] is not None:
             detail += f" · 회수 계산액 {event['recovery_pnl']:+.2f} USDT"
     elif action == "stop_exit":
-        title = "🛑 손절 부분 체결" if remaining else "🛑 손절 체결"
+        method = "지정가" if event["stop_execution"] == "limit" else "시장가"
+        partial = remaining or event["filled_qty"] < D(event["requested_qty"])
+        title = f"🛑 {method} 손절 " + ("부분 체결" if partial else "체결")
         position_stage = {"recovery_stop": "재진입 ", "protective_stop": "최대 비중 "}
-        detail = f"🎯 {position_stage.get(reason.get('rule'), '')}보호 손절 · {roe}% ROE"
+        detail = f"🎯 {position_stage.get(reason.get('rule'), '')}손절 기준 · {roe}% ROE"
     else:
         title = "✅ 익절 부분 체결" if remaining else "✅ 전량 익절"
         rule = reason.get("rule")
@@ -150,7 +154,7 @@ def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_r
     def display(key, unit="", *, signed=False):
         def format_value(value):
             if key == "stop_kind":
-                return {"limit": "지정가", "market": "시장가"}[value]
+                return {"limit": "지정가", "market": "시장가", "limit_market": "지정가 + 잔량 시장가"}[value]
             number = D(value).normalize()
             return format(number, "+,f" if signed else ",f").replace("-", "−") + unit
 
@@ -161,6 +165,9 @@ def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_r
 
     status = "🟢 거래소 연결 완료" if ready else "🟡 거래소 동기화 대기"
     mode_label = "자동매매" if mode == "auto" else "자동 진입 · 수동 청산"
+    fallback = ""
+    if "limit_market" in (active["stop_kind"], saved["stop_kind"]):
+        fallback = f"잔량 시장가 {display('market_stop_roe', '%', signed=True)} ROE 이하 · 청산 호가 기준\n"
     boost = "수익금 증액 꺼짐"
     if boost_enabled:
         boost = "수익금 증액 켜짐"
@@ -182,14 +189,14 @@ def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_r
         "타점 Binance · 주문 Bitget\n\n"
         "📊 <b>진입과 비중</b>\n"
         f"거래량 기준 {display('volume', ' BTC')} · 1분봉\n"
-        f"손실 물타기 {display('add_loss_roe', '%', signed=True)} ROE 이하\n"
+        f"손실 물타기 {display('add_loss_roe', '%', signed=True)} ROE 이하 · 최대 {display('max_adds', '회')}\n"
         f"첫 진입 <b>{display('entry_pct', '%')}</b> · 최대 <b>{display('max_margin_pct', '%')}</b>\n"
         f"{boost}\n\n"
         "🎯 <b>익절과 손절</b>\n"
         f"첫 비중 {display('first_roe', '%', signed=True)} ROE · "
         f"순환매 {display('rotation_roe', '%', signed=True)} ROE\n"
         f"진입 후 고점·저점 괴리율 {display('gap_pct', '%')} · "
-        f"손절 {display('stop_roe', '%', signed=True)} ROE {display('stop_kind')}\n"
+        f"손절 {display('stop_roe', '%', signed=True)} ROE {display('stop_kind')}\n{fallback}"
         f"손절 후 즉시 재진입 {display('max_reentries', '회')}\n"
         f"멘징 후 {display('recovery_keep_pct', '%')} 유지 · "
         f"추가 목표 {display('runner_extra_roe', '%p', signed=True)} ROE\n"

@@ -46,6 +46,8 @@ class Trade:
     range_high: str = "0"
     range_low: str = "0"
     range_through: int | None = None
+    market_stop: dict = field(default_factory=dict)
+    stop_partial: bool = False
 
 
 @dataclass
@@ -80,9 +82,11 @@ class Engine:
         self.store = store
         self.notify = notify
         saved = store.load("engine", {})
-        self.settings = Settings().update(saved.get("settings", {}))
+        self.settings = Settings.restore(saved.get("settings", {}))
         self.mode = saved.get("mode", "auto")
         self.trade = Trade(**saved["trade"]) if saved.get("trade") else None
+        if self.trade:
+            self.trade.settings = Settings.restore(self.trade.settings, active=True).dump()
         self.pending = saved.get("pending")
         self.orders = {role: WorkingOrder.load(data)
                        for role, data in saved.get("orders", {}).items()}
@@ -165,6 +169,8 @@ class Engine:
         self.quote_timestamp = event_at
         self.book_minute = event_at // 60_000 * 60_000
         if self.trade and self.position.size:
+            # Never lose a brief breach when multiple ticker events are coalesced.
+            self.latch_market_stop()
             self.signal("check_position")
         elif self.trade and self.trade.phase == "reenter":
             self.signal("reenter")
@@ -213,9 +219,12 @@ class Engine:
         return account_status_message(wallet, available, position, quote)
 
     async def timer(self):
+        last_sync = time.monotonic()
         while True:
-            await asyncio.sleep(15)
-            self.signal("sync")
+            await asyncio.sleep(0.5)
+            if (self.trade and self.trade.market_stop) or time.monotonic() - last_sync >= 15:
+                self.signal("sync")
+                last_sync = time.monotonic()
 
     async def run(self):
         while True:
@@ -327,10 +336,14 @@ class Engine:
             "gross_pnl": (price - entry) * filled * direction if not opening and price and entry else None,
             "before_pct": before * entry / LEVERAGE / seed * 100 if seed and before else None,
             "remaining_pct": self.position.margin / seed * 100 if seed else None,
-            "adds": trade.adds if trade else 0, "retries": trade.retries if trade else 0,
+            "adds": trade.adds if trade else 0, "max_adds": cfg.max_adds,
+            "retries": trade.retries if trade else 0,
             "loss_before": loss_before, "recovery_pnl": recovery_pnl,
             "reason": reason,
         }
+        if action == "stop_exit":
+            event["stop_execution"] = ("limit" if source["kind"] in
+                                       {"stop_limit", "stop_triggered_limit"} else "market")
         audit("order_filled", **event)
         if action in FILL_ALERTS:
             self.notify(fill_alert(event))
@@ -349,6 +362,8 @@ class Engine:
         previous = order.filled
         order.filled = D(report["executedQty"])
         if order.role == "stop":
+            if self.trade and order.filled:
+                self.trade.stop_partial = True
             if order.algo or order.kind == "stop_triggered_limit":
                 self.stop_remaining(order, report)
         elif report["status"] not in FINAL and order.filled > previous:
@@ -507,6 +522,10 @@ class Engine:
         if self.position.size:
             return
         trade = self.trade
+        trade.market_stop.clear()
+        trade.stop_partial = False
+        if trade.phase == "stopped":
+            return
         limit = self.config.max_reentries
         if trade.retries >= limit:
             # Do not reuse a running Binance candle after the final stop, even on restart.
@@ -537,6 +556,14 @@ class Engine:
             self.validated = True
         self.position = await self.exchange.position()
         if self.pending and not await self.resolve_market():
+            return
+
+        # A lagging plan/child lookup must not block an emergency reduction.
+        if (self.trade and self.position.size and self.position.direction == self.trade.direction
+                and self.position.size <= D(self.trade.known_qty)
+                and self.user_online and self.latch_market_stop()):
+            self.ready = True
+            await self.check_market_stop(verified=self.position)
             return
 
         for role in ("stop", "profit"):
@@ -574,9 +601,10 @@ class Engine:
                     audit("position_size_reconciled", previous_qty=previous_qty,
                           new_qty=self.position.qty, mode=self.mode)
                 self.trade.known_qty = str(self.position.size)
-                if self.trade.phase == "rotation" and self.position.size <= D(self.trade.base_qty):
+                if (self.trade.phase == "rotation" and not self.trade.stop_partial
+                        and self.position.size <= D(self.trade.base_qty)):
                     self.trade.adds = 0
-        if self.trade and self.position.size and self.trade.phase == "rotation":
+        if self.trade and self.position.size and self.trade.phase == "rotation" and not self.latch_market_stop():
             await self.load_window()
         if not self.ready and self.user_online:
             audit("sync_ready", position_qty=self.position.qty, mode=self.mode)
@@ -639,8 +667,26 @@ class Engine:
 
     async def resolve_market(self, report=None):
         pending = self.pending
+        fallback = pending["kind"] == "stop_exit" and (pending.get("reason") or {}).get("rule") == "market_stop"
         report = report or await self.exchange.lookup(pending["id"])
         if report is None:
+            if fallback:
+                # A lost acknowledgement is not proof of a fill or a rejection.
+                # An independently verified full limit fill can settle the race.
+                stop = self.orders.get("stop")
+                if stop and not self.position.size:
+                    terminal, limit = await self.inspect(stop)
+                    if terminal and limit and stop.filled >= stop.qty:
+                        await self.finish_order(stop, limit)
+                        self.pending = None
+                        self.save()
+                        return True
+                # Retain the existing timeout policy only when the position
+                # is unchanged and there is no live order with this client ID.
+                if (time.time() - pending["created"] <= 30
+                        or self.position.qty != D(pending["before"])
+                        or pending["id"] in await self.exchange.open_bot_orders()):
+                    return False
             if time.time() - pending.get("created", time.time()) > 30:
                 self.position = await self.exchange.position()
                 if self.position.qty == D(pending["before"]):
@@ -657,7 +703,9 @@ class Engine:
         filled = D(report["executedQty"])
         expected = D(pending["before"]) + (1 if pending["side"] == "BUY" else -1) * filled
         self.position = await self.exchange.position()
-        if self.position.qty != expected:
+        # A simultaneous reduce-only limit fill can leave less than expected.
+        if self.position.qty != expected and not (
+                fallback and expected * self.position.qty >= 0 and self.position.size < abs(expected)):
             return False
         kind = pending["kind"]
         trade = self.trade
@@ -781,8 +829,60 @@ class Engine:
               order_id=result.get("orderId"), algo_id=result.get("algoId"),
               qty=qty, price=price)
 
+    def at_add_limit(self, cfg):
+        if self.trade.stop_partial or self.trade.adds >= cfg.max_adds:
+            return True
+        estimate = self.ask if self.fresh_quote() else self.position.entry
+        minimum = self.exchange.minimum_opening_quantity(estimate) * estimate / LEVERAGE
+        return D(self.trade.seed) * cfg.margin_cap_pct / 100 - self.position.margin < minimum
+
+    def latch_market_stop(self):
+        trade, pos = self.trade, self.position
+        if not trade or not pos.size or pos.direction != trade.direction:
+            return False
+        if trade.market_stop:
+            return True
+        if self.pending or not self.fresh_quote() or pos.entry <= 0 or pos.size > D(trade.known_qty):
+            return False
+        if self.mode != "auto" and "stop" not in self.orders:
+            return False
+        cfg = self.config
+        if (cfg.stop_kind != "limit_market" or trade.phase not in {"rotation", "recovery", "runner"}
+                or (trade.phase != "recovery" and not self.at_add_limit(cfg))):
+            return False
+        quote = self.bid if pos.direction == 1 else self.ask
+        observed = roe_at(pos.entry, pos.direction, quote)
+        if observed > cfg.market_stop_roe:
+            return False
+        trade.market_stop = {"rule": "market_stop", "target_roe": str(cfg.market_stop_roe),
+                             "observed_roe": str(observed), "quote": str(quote)}
+        if not D(trade.recovery_budget):
+            trade.recovery_budget = str(pos.margin)
+        self.save()
+        audit("market_stop_triggered", **trade.market_stop)
+        return True
+
+    async def check_market_stop(self, *, verified=None):
+        if not self.latch_market_stop():
+            return False
+        if not self.can_order:
+            return True
+        # Do not remove exchange protection while waiting for REST. One-way
+        # reduceOnly prevents a late fill from opening a reversed position.
+        live = verified or await self.exchange.position()
+        if (not live.size or live.direction != self.trade.direction
+                or live.size > self.position.size or live.entry != self.position.entry):
+            self.signal("sync")
+            return True
+        self.position = live
+        await self.market("stop_exit", live.size, self.exit_side, True,
+                          reason=dict(self.trade.market_stop))
+        return True
+
     async def plan_orders(self):
         if not self.can_order:
+            return
+        if await self.check_market_stop():
             return
         if self.mode == "entry_only":
             await self.cancel_order("profit")
@@ -795,10 +895,7 @@ class Engine:
         gap_exit = trade.phase == "rotation" and self.range_gap()
         if gap_exit and await self.check_exit():
             return
-        cap = D(trade.seed) * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
-        estimate = self.ask if self.fresh_quote() else pos.entry
-        minimum_margin = self.exchange.minimum_opening_quantity(estimate) * estimate / LEVERAGE
-        maxed = trade.adds >= 4 or cap - pos.margin < minimum_margin
+        maxed = self.at_add_limit(cfg)
         if trade.phase == "recovery" or maxed:
             if not D(trade.recovery_budget):
                 trade.recovery_budget = str(pos.margin)
@@ -812,7 +909,7 @@ class Engine:
             if stop > 0:
                 previous = self.orders.get("stop")
                 kind = ("stop_triggered_limit" if previous and previous.kind == "stop_triggered_limit"
-                        else f"stop_{cfg.stop_kind}")
+                        else "stop_market" if cfg.stop_kind == "market" else "stop_limit")
                 rule = "recovery_stop" if trade.phase == "recovery" else "protective_stop"
                 await self.working("stop", kind, stop, pos.size,
                                    reason={"rule": rule, "target_roe": cfg.stop_roe})
@@ -873,7 +970,8 @@ class Engine:
     def can_add(self, candle_start):
         trade = self.trade
         return (self.can_order and self.mode == "auto" and trade and self.position.size
-                and trade.phase in {"rotation", "runner"} and trade.adds < 4
+                and trade.phase in {"rotation", "runner"} and trade.adds < self.config.max_adds
+                and not trade.market_stop and not trade.stop_partial
                 and candle_start > self.consumed and "stop" not in self.orders)
 
     def candle_context(self, candle):
@@ -939,7 +1037,7 @@ class Engine:
         if self.profit_boost_enabled:
             previous_pnl = D(self.profit_boost_pnl) if self.profit_boost_pnl is not None else None
             bonus = max(D(0), previous_pnl or D(0))
-            cap = seed * min(self.settings.max_margin_pct, self.settings.entry_pct * 16) / 100
+            cap = seed * self.settings.margin_cap_pct / 100
             if not self.profit_boost_round:
                 boost_reason = "base_round"
             elif previous_pnl is None:
@@ -972,10 +1070,10 @@ class Engine:
 
     async def add(self, candle_start, *, reason):
         seed, cfg, pos = D(self.trade.seed), self.config, self.position
-        cap = seed * min(cfg.max_margin_pct, cfg.entry_pct * 16) / 100
+        cap = seed * cfg.margin_cap_pct / 100
         remaining_margin = cap - pos.margin
         margin = min(pos.margin, remaining_margin)
-        if margin <= 0 or "stop" in self.orders:
+        if margin <= 0 or "stop" in self.orders or self.trade.adds >= cfg.max_adds:
             return
         if not self.fresh_quote():
             self.order_skipped("add", candle_start, "stale_execution_quote")
@@ -1005,7 +1103,8 @@ class Engine:
                                before_qty=pos.qty, remaining_qty=self.position.qty)
             self.signal("sync")
             return
-        if not self.fresh_quote() or (reason["rule"] == "volume_signal" and not self.signal_online):
+        if (self.trade.market_stop or not self.fresh_quote()
+                or (reason["rule"] == "volume_signal" and not self.signal_online)):
             self.order_skipped("add", candle_start, "execution_feed_unavailable")
             self.signal("sync")
             return
@@ -1013,6 +1112,8 @@ class Engine:
                           reason=reason)
 
     async def check_position(self):
+        if await self.check_market_stop():
+            return
         if await self.check_exit():
             return
         minute = self.book_minute
@@ -1048,7 +1149,8 @@ class Engine:
                 and await self.cancel_order("stop") and self.position == pos):
             quote = self.bid if pos.direction == 1 else self.ask
             observed = roe_at(pos.entry, pos.direction, quote)
-            if not self.fresh_quote() or observed < threshold or (not gap and observed == threshold):
+            if (self.trade.market_stop or not self.fresh_quote()
+                    or observed < threshold or (not gap and observed == threshold)):
                 self.signal("sync")
                 return True
             reason = {"rule": "range_gap_tp" if gap else "first_tp", "target_roe": threshold,

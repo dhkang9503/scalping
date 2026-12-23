@@ -50,6 +50,7 @@ fi
 
 sudo -n systemd-run --quiet --wait --pipe --collect --uid="$account" \
     --property="WorkingDirectory=$release" --property="EnvironmentFile=$root/.env" \
+    --property="Environment=STATE_DB=$root/data/state-bitget-$target.sqlite3" \
     "$release/.venv/bin/python" -m scalper --check-env "$target"
 
 if [[ "$operation" == prepare ]]; then
@@ -96,6 +97,7 @@ if sudo -n systemctl restart "$service" && sudo -n systemctl is-active --quiet "
             awk '
                 / (Binance signal and Bitget market\/account streams are ready|Profit boost setting at startup: (on|off))$/ { print }
                 / Max reentries at startup: active=[0-9]+ saved=[0-9]+ mode=(auto|entry_only)$/ { print }
+                / Strategy (active|saved) entry=[0-9.]+ adds=[0-9]+ add_roe=-[0-9.]+ cap=[0-9.]+ stop=(limit_market|limit|market) primary=-[0-9.]+ fallback=-[0-9.]+$/ { print }
                 / WARNING / { warnings++ }
                 / (ERROR|CRITICAL) |Traceback \(most recent call last\)/ { errors++ }
                 END { printf "Startup warnings=%d errors=%d\n", warnings, errors }
@@ -106,7 +108,7 @@ if sudo -n systemctl restart "$service" && sudo -n systemctl is-active --quiet "
     exit 0
 fi
 
-sudo -n journalctl -u "$service" -n 30 --no-pager || true
+echo "Service startup failed. Check the private service journal."
 sudo -n systemctl stop "$service" || true
 if [[ -f "$previous_unit" ]]; then
     sudo -n install -m 644 "$previous_unit" "$unit_path"
