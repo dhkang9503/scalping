@@ -1,0 +1,115 @@
+name: Read completed cycles once
+on:
+  push:
+    branches: [ops/closed-history-20261217]
+permissions:
+  contents: read
+concurrency:
+  group: scalping-ec2
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'dhkang9503/scalping' && github.event.before == '7998b81e4f02f37f54c3c344be8a4d8091ab5d09' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Count confirmed bot events in the service journal
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?missing EC2_HOST}" "${EC2_USER:?missing EC2_USER}"
+          : "${EC2_SSH_PRIVATE_KEY:?missing EC2_SSH_PRIVATE_KEY}"
+          : "${EC2_SSH_KNOWN_HOSTS:?missing EC2_SSH_KNOWN_HOSTS}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$EC2_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          if ! ssh-keygen -F "$EC2_HOST" -f "$ssh_dir/known_hosts" >/dev/null; then
+            # Accept one explicitly pinned ED25519 public key even if the saved
+            # known_hosts entry uses another address for this EC2 instance.
+            awk -v host="$EC2_HOST" '
+              /^[[:space:]]*(#|$)/ { next }
+              $1 == "ssh-ed25519" { key = $2; count++; next }
+              $1 !~ /^@/ && $2 == "ssh-ed25519" { key = $3; count++; next }
+              { invalid = 1 }
+              END {
+                if (invalid || count != 1 || key !~ /^[A-Za-z0-9+\/=]+$/) exit 1
+                print host, "ssh-ed25519", key
+              }
+            ' "$ssh_dir/known_hosts" > "$ssh_dir/pinned_host" || {
+              echo "::error::EC2_SSH_KNOWN_HOSTS must contain an entry for EC2_HOST or a single verified ED25519 host key"
+              exit 1
+            }
+            ssh-keygen -lf "$ssh_dir/pinned_host" >/dev/null
+            mv "$ssh_dir/pinned_host" "$ssh_dir/known_hosts"
+          fi
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o UserKnownHostsFile="$ssh_dir/known_hosts" "$EC2_USER@$EC2_HOST" \
+            'bash -se' <<'REMOTE_AUDIT'
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVJVENDQW9tZ0F3SUJBZ0lVZE5rWGRGZFVwUTBuVWhRWUM5Slp0emF6alp3d0RRWUpLb1pJaHZjTkFRRUwKQlFBd0lERWVNQndHQTFVRUF3d1ZkR1Z0Y0c5eVlYSjVMV041WTJ4bExXMWhkR05vTUI0WERUSTJNVEl5TXpBeQpOREl5TkZvWERUSTJNVEl5TlRBeU5ESXlORm93SURFZU1Cd0dBMVVFQXd3VmRHVnRjRzl5WVhKNUxXTjVZMnhsCkxXMWhkR05vTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUFzaENWZ1VWQnRVbTAKaTUvYlNFNkVwOTJkT1k2UFMvRzFuQVhZM1kvNnAwd1ZWdWpDWFhEMlF4ckE5OVphdmwxSlpPMWg2eExqQmttagpKQTV1aStHd1BoeUVlZXJmNFZmMExBcVR2WjNlaEUyT3Q2MS9qb1BrRWUzRGM5NUtKVGRZYXVJNlViQ3lZTkdlClhCamZITnZqOGhZbVMrd3hVYnNBcUVvNG1DYTd2RVNwdTZwUklKakhkT3o3MEVtWE1VekFvdFoydTlUcnVTOFMKWmY4WVUrSzdGSW4yR2RSdjhRQjBkVW91OXFGNlVMamNKSWZmcmNOeS84WTZoSHU0Qm92ZmhVVGhQSlptc01hdgpTUW1sZmxTTG9MVkZjcHFOUDVRbFl6MHFqZDdYOEpLZXRhZUhlQ2U4akFYRTV5djluaXBSOTYyc2ExYlkzY0NZCkpla0V0WVFIRUs3S2FNUHFoakVab2xYUm1UeWZ1QVZUaXhpMFB3dHUwWlMzZDhoT2N1dEliSEFvZ21GMXAwTk8KRzVPZUpjRnlEVDVJamRjaXFLRWdLUW5MQ3RaRnd5dUxNSFh1bEhCUnNsRWpzK1FXV2pwdzU1U3M0eVU4SVFxWgpsY1BzMGlqaEJ3bEdpOW50UDJNMVZQcTh3QXZ5TVhPOGFrMjhrU284V2NwT3FHMzRIOVovQWdNQkFBR2pVekJSCk1CMEdBMVVkRGdRV0JCUTlYS0pzM1VpZkcwQ1RLY1dXQjhWWG1wemtFakFmQmdOVkhTTUVHREFXZ0JROVhLSnMKM1VpZkcwQ1RLY1dXQjhWWG1wemtFakFQQmdOVkhSTUJBZjhFQlRBREFRSC9NQTBHQ1NxR1NJYjNEUUVCQ3dVQQpBNElCZ1FDT2FwN2IybUtLWjVHUzczMXZSR2FrV3FXamhDRlJJOVBNcTRaaXhKTWxXbU9TbnF5UUVveFF0b0VZCmx3OUpvZFdOQW9JYkkrTGZ0Ny9pMVpRaG1wV0d4b3FKQkVPbGFhU3JBYkFKbmJTTE1xb0hXcFQ4NGtBSU8xQUcKR3Z2MHlOak8wMmZHUHBOSndDalF4cHlwRnpjSmRRUUliTzZLU2N6TUlLcXNmanBYVUkxMUM1dndadHRDQmxTKwpya0xjV3dCOGwyS0VzbXl6OUVBbEF4K3o0em1UcitqeHZ3T3dZUzJ0NUJXc3ptRXl6cnZvdHh4TXM1Rzd6NlpoCm1hY2p0Y09HNDBmSGZmeThDbmNuM3VZMW9MMDNYVU1CenlUbytoaHJqMHYxb2pXU1lBekp6Z3owUGNpM2lUaGIKZlh3SzE4SlZxSlFKK21GK1gyWjk3clFyUGM0N2RDRWR2bXc4a2ZUUHlkMDN6K1JNdlV5TjBGWTlJUHNFbkZTMApVWldwVHNLNnFDWjREdmxtUlVUQmZ3MkN4VHB0NE1VR0w2b1d2b21QdG9rbzVoVFBoNUFnd3NJQ1lRa0Z2alhUCmpSNnNRd01jMnNOTW9iVDJaZDh2VWoxaVV5SWpXSnQramFXbnpiR3ZJUUo1Yjhyai9jKzZoS3AzVk5wZVlud1YKZm5DbGFncz0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=' | base64 -d > "$scratch/cert.pem"
+          cat > "$scratch/count.py" <<'PYTHON'
+          import json, sys, time
+          from decimal import Decimal
+          from datetime import datetime, timezone
+          start = int(datetime(2026,12,4,18,tzinfo=timezone.utc).timestamp()*1000)
+          events = []
+          orders = {}
+          bad = 0
+          for line in sys.stdin:
+              try:
+                  j = json.loads(line)
+                  ts = int(j['__REALTIME_TIMESTAMP'])//1000
+                  if ts < start:
+                      continue
+                  m = json.loads(j['MESSAGE'].split('trade_event ',1)[1])
+                  if m.get('symbol','BTCUSDT')!='BTCUSDT':
+                      continue
+                  key = m['event']
+                  reason = m.get('reason') if isinstance(m.get('reason'),dict) else {}
+                  if key == 'volume_signal':
+                      events.append([ts,key,m.get('candle_time'),m.get('candle_direction'),m.get('volume'),m.get('volume_threshold'),m.get('candle_price')])
+                  elif key == 'settings_changed':
+                      events.append([ts,key,{k:v for k,v in (m.get('current') or {}).items() if k in ('volume','rotation_roe','add_loss_roe','first_roe','entry_pct','max_margin_pct','gap_pct','stop_roe','profit_boost')},m.get('pending')])
+                  elif key == 'order_filled':
+                      action = m.get('action')
+                      if action not in ('entry','reentry','add','exit','stop_exit','rotation_exit','recovery_exit'):
+                          action = 'other'
+                      if Decimal(str(m.get('filled_qty') or 0))<=0:
+                          continue
+                      ident = m.get('order_id') or m.get('client_id') or ('ts',ts)
+                      n = orders.setdefault(ident,len(orders)+1)
+                      remaining = m.get('remaining_qty')
+                      flat = None if remaining is None else Decimal(str(remaining))==0
+                      events.append([ts,action,flat,n,int(m.get('retries') or 0),m.get('side')=='BUY', float(m.get('price') or 0), float(m.get('filled_qty') or 0), reason.get('rule'),reason.get('candle_time'),reason.get('volume_threshold'),reason.get('target_roe'),(reason.get('profit_boost') or {}).get('round')])
+                  elif key == 'profit_boost_cycle_closed':
+                      events.append([ts,'cycle_end',bool(m.get('full_stop'))])
+                  elif key in ('reentry_finished','reentry_scheduled'):
+                      events.append([ts,key,m.get('reason')=='retry_limit'])
+                  elif key in ('external_position_closed','external_position_detected','position_size_reconciled'):
+                      events.append([ts,key])
+              except (ValueError,KeyError,IndexError,TypeError,ArithmeticError):
+                  bad += 1
+          print(json.dumps({'as_of':int(time.time()*1000),'bad':bad,'events':events},separators=(',',':')))
+          PYTHON
+          sudo -n journalctl -u scalping.service --since="2026-12-04 18:00:00 UTC" \
+            -g 'trade_event .*"(volume_signal|settings_changed|order_filled|profit_boost_cycle_closed|reentry_finished|reentry_scheduled|external_position_closed|external_position_detected|position_size_reconciled)"' \
+            -q -o json --no-pager --output-fields=__REALTIME_TIMESTAMP,MESSAGE \
+            | python3 -B "$scratch/count.py" \
+            | gzip -9c | openssl cms -encrypt -binary -aes-256-cbc -outform DER -out "$scratch/out.cms" "$scratch/cert.pem"
+          test -s "$scratch/out.cms"
+          echo 'BEGIN_SEALED_REPORT'
+          base64 -w 192 "$scratch/out.cms"
+          echo 'END_SEALED_REPORT'
+          REMOTE_AUDIT
