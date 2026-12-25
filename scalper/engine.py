@@ -8,10 +8,11 @@ from uuid import uuid4
 import aiohttp
 
 from .exchange import ExchangeError
-from .settings import PROFIT_BOOST_ROUNDS, Settings
+from .settings import Settings
 from .strategy import (D, LEVERAGE, SYMBOL, Position, down, price_at_roe, roe_at,
                        recovery_price, unfavorable_gap_pct)
-from .telegram import HELP_MESSAGE, account_status_message, fill_alert, settings_message, volume_alert
+from .telegram import (HELP_MESSAGE, account_status_message, entry_label, fill_alert,
+                       settings_message, volume_alert)
 
 
 log = logging.getLogger(__name__)
@@ -91,12 +92,6 @@ class Engine:
         self.orders = {role: WorkingOrder.load(data)
                        for role, data in saved.get("orders", {}).items()}
         self.consumed = saved.get("consumed", -1)
-        boost = saved.get("profit_boost", {})
-        self.profit_boost_enabled = boost.get("enabled", False)
-        self.profit_boost_round = boost.get("round", 0)
-        self.profit_boost_pnl = boost.get("pnl")
-        self.profit_boost_orders = boost.get("orders") if self.trade else None
-        self.profit_boost_full_stop = bool(self.trade and boost.get("full_stop"))
         self.position = Position()
         self.candles = {}
         self.range_dirty = True
@@ -118,12 +113,6 @@ class Engine:
         self.store.save("engine", {"settings": self.settings.dump(), "mode": self.mode,
                                    "trade": asdict(self.trade) if self.trade else None,
                                    "pending": self.pending, "consumed": self.consumed,
-                                   "profit_boost": {
-                                       "enabled": self.profit_boost_enabled,
-                                       "round": self.profit_boost_round, "pnl": self.profit_boost_pnl,
-                                       "orders": self.profit_boost_orders if self.trade else None,
-                                       "full_stop": self.profit_boost_full_stop if self.trade else False,
-                                   },
                                    "orders": {k: asdict(v) for k, v in self.orders.items()}})
 
     @property
@@ -266,25 +255,8 @@ class Engine:
             return HELP_MESSAGE
         if verb in {"/start", "/settings"}:
             return settings_message(self.config.dump(), self.settings.dump(),
-                                    mode=self.mode, ready=self.ready,
-                                    boost_enabled=self.profit_boost_enabled,
-                                    boost_round=self.profit_boost_round,
-                                    boost_pnl=self.profit_boost_pnl,
-                                    boost_in_progress=bool(self.trade))
+                                    mode=self.mode, ready=self.ready)
         if verb == "/set":
-            if len(args) == 3 and args[1] == "profit_boost":
-                if args[2] not in {"on", "off"}:
-                    raise ValueError("profit_boost는 on 또는 off")
-                enabled = args[2] == "on"
-                if enabled != self.profit_boost_enabled:
-                    self.profit_boost_enabled = enabled
-                    self.profit_boost_round = 0
-                    self.profit_boost_pnl = self.profit_boost_orders = None
-                    self.profit_boost_full_stop = False
-                    self.save()
-                    audit("profit_boost_changed", enabled=enabled)
-                return ("수익금 증액 켰어. 다음 기본 비중 진입부터 계산해" if enabled
-                        else "수익금 증액 껐어. 다음 진입은 기본 비중으로 들어가")
             if len(args) == 5 and args[1] == "weights":
                 changes = dict(zip(("entry_pct", "max_margin_pct", "recovery_keep_pct"), args[2:]))
             elif len(args) == 3:
@@ -295,9 +267,15 @@ class Engine:
             self.settings = self.settings.update(changes)
             self.save()
             updated = self.settings.dump()
-            audit("settings_changed", previous={key: previous[key] for key in changes},
-                  current={key: updated[key] for key in changes}, pending=bool(self.trade))
-            return "저장했어. 다음 독립 타점부터 적용해" if self.trade else "저장했어. 바로 적용해"
+            keys = set(changes)
+            if previous["entry_mode"] != updated["entry_mode"]:
+                keys.add("entry_mode")
+            audit("settings_changed", previous={key: previous[key] for key in keys},
+                  current={key: updated[key] for key in keys}, pending=bool(self.trade))
+            reply = "저장했어. 다음 독립 타점부터 적용해" if self.trade else "저장했어. 바로 적용해"
+            if keys & {"entry_pct", "entry_usdt", "entry_mode"}:
+                reply += f"\n첫 진입 {entry_label(updated)}"
+            return reply
         if verb == "/mode" and len(args) == 2 and args[1] in {"auto", "entry_only"}:
             if self.mode != args[1]:
                 previous = self.mode
@@ -420,7 +398,6 @@ class Engine:
         if trade and order.filled and report:
             if order.role == "stop" or order.kind == "recovery":
                 pnl = await self.book_recovery_pnl(report, order.entry)
-            self.track_profit_boost_fill(report, order.side)
             if order.role == "stop":
                 self.schedule_reentry_if_flat(report.get("updateTime"))
             elif order.kind == "recovery":
@@ -464,50 +441,6 @@ class Engine:
         self.trade.loss = str(max(D(0), D(self.trade.loss) - pnl))
         return pnl
 
-    def track_profit_boost_fill(self, report, side):
-        orders = self.profit_boost_orders
-        if orders is not None:
-            qty = D(report["executedQty"])
-            order_id = str(report.get("orderId") or "")
-            orders[order_id] = str(qty if side == "BUY" else -qty)
-
-    async def profit_boost_cycle_pnl(self, orders):
-        if not orders or "" in orders or sum(map(D, orders.values())):
-            return None, "unmatched_fills"
-        pnl = D(0)
-        try:
-            async with asyncio.timeout(5):
-                for order_id, signed_qty in orders.items():
-                    fills = await self.exchange.trades(order_id)
-                    if sum(D(fill["qty"]) for fill in fills) != abs(D(signed_qty)):
-                        return None, "incomplete_fills"
-                    for fill in fills:
-                        if fill["commissionAsset"] != "USDT":
-                            return None, "unverified_usdt_fee"
-                        pnl += D(fill["realizedPnl"]) - D(fill["commission"])
-        except (ValueError, ArithmeticError, KeyError, *NETWORK):
-            return None, "fill_lookup_failed"
-        return pnl, "settled"
-
-    async def finish_profit_boost_cycle(self):
-        if self.profit_boost_orders is None:
-            return
-        pnl, pnl_status = await self.profit_boost_cycle_pnl(self.profit_boost_orders)
-        self.profit_boost_orders = None
-        completed_round = self.profit_boost_round
-        full_stop = self.profit_boost_full_stop
-        if full_stop or completed_round == PROFIT_BOOST_ROUNDS:
-            self.profit_boost_round = 0
-            reason = "full_stop" if full_stop else "rounds_completed"
-        else:
-            self.profit_boost_round += 1
-            reason = "next_round"
-        self.profit_boost_pnl = str(pnl) if pnl is not None else None
-        audit("profit_boost_cycle_closed", round=completed_round, net_pnl_usdt=pnl,
-              pnl_status=pnl_status, full_stop=full_stop, reason=reason,
-              next_round=self.profit_boost_round,
-              next_bonus_usdt=max(D(0), pnl or D(0)) if self.profit_boost_round else D(0))
-
     def recovery_keep_qty(self):
         return down(D(self.trade.seed) * self.config.recovery_keep_pct / 100
                     * LEVERAGE / self.position.entry, self.exchange.market_step)
@@ -532,7 +465,6 @@ class Engine:
             timestamp = int(filled_at or 0) or int(time.time() * 1000) + self.exchange.clock_offset
             self.consumed = max(self.consumed, timestamp // 60_000 * 60_000)
             trade.phase = "stopped"
-            self.profit_boost_full_stop = True
             reason = "retry_limit" if limit else "reentry_disabled"
         elif self.mode == "auto" and D(trade.loss) > 0:
             trade.phase = "reenter"
@@ -582,14 +514,11 @@ class Engine:
                 if self.trade.phase != "reenter" or self.mode != "auto":
                     if D(self.trade.known_qty):
                         audit("external_position_closed", previous_qty=self.trade.known_qty)
-                    await self.finish_profit_boost_cycle()
                     self.trade = None
             elif self.position.direction != self.trade.direction:
                 self.mode = "entry_only"
                 audit("external_position_detected", reason="direction_changed",
                       previous_qty=self.trade.known_qty, new_qty=self.position.qty, mode=self.mode)
-                self.profit_boost_round = 0
-                self.profit_boost_pnl = None
                 self.trade = None
             elif self.position.size != D(self.trade.known_qty):
                 previous_qty = D(self.trade.known_qty)
@@ -717,13 +646,9 @@ class Engine:
                 self.set_runner_if_sized(report)
             else:
                 self.schedule_reentry_if_flat(report.get("updateTime"))
-        if trade and filled:
-            self.track_profit_boost_fill(report, pending["side"])
         self.pending = None
         if not filled:
             if kind in {"entry", "reentry"}:
-                if kind == "reentry" and trade:
-                    await self.finish_profit_boost_cycle()
                 self.trade = None
         elif kind == "entry":
             self.trade.base_qty = str(self.position.size)
@@ -771,8 +696,6 @@ class Engine:
             if rejected:
                 self.pending = None
                 if kind in {"entry", "reentry"}:
-                    if kind == "reentry" and self.trade:
-                        await self.finish_profit_boost_cycle()
                     self.trade = None
                 self.save()
             raise
@@ -834,7 +757,7 @@ class Engine:
             return True
         estimate = self.ask if self.fresh_quote() else self.position.entry
         minimum = self.exchange.minimum_opening_quantity(estimate) * estimate / LEVERAGE
-        return D(self.trade.seed) * cfg.margin_cap_pct / 100 - self.position.margin < minimum
+        return cfg.margin_cap(D(self.trade.seed)) - self.position.margin < minimum
 
     def latch_market_stop(self):
         trade, pos = self.trade, self.position
@@ -1027,50 +950,36 @@ class Engine:
             self.order_skipped("entry", candle.start, "execution_feed_unavailable")
             return
         estimate = self.ask
-        base_margin = seed * self.settings.entry_pct / 100
-        margin = base_margin
+        cfg = self.settings
+        margin = cfg.entry_margin(seed)
+        cap = cfg.margin_cap(seed)
         if margin <= 0 or margin > available:
             self.order_skipped("entry", candle.start, "insufficient_margin",
                                required=margin, available=available)
             return
+        if margin > cap:
+            self.order_skipped("entry", candle.start, "margin_cap", required=margin, cap=cap)
+            return
+        if cfg.max_reentries and seed * cfg.recovery_keep_pct / 100 >= cap:
+            self.order_skipped("entry", candle.start, "recovery_keep_too_large",
+                               keep=seed * cfg.recovery_keep_pct / 100, cap=cap)
+            return
         context = self.candle_context(candle)
-        if self.profit_boost_enabled:
-            previous_pnl = D(self.profit_boost_pnl) if self.profit_boost_pnl is not None else None
-            bonus = max(D(0), previous_pnl or D(0))
-            cap = seed * self.settings.margin_cap_pct / 100
-            if not self.profit_boost_round:
-                boost_reason = "base_round"
-            elif previous_pnl is None:
-                boost_reason = "unverified_pnl"
-            elif not bonus:
-                boost_reason = "nonpositive_pnl"
-            elif base_margin + bonus > min(cap, self.exchange.max_notional / LEVERAGE):
-                boost_reason = "margin_cap"
-            elif base_margin + bonus > available:
-                boost_reason = "insufficient_margin"
-            else:
-                boost_reason = "applied"
-                margin += bonus
-            context["profit_boost"] = {
-                "round": self.profit_boost_round, "previous_net_pnl_usdt": previous_pnl,
-                "base_margin_usdt": base_margin, "bonus_usdt": margin - base_margin,
-                "order_margin_usdt": margin, "reason": boost_reason,
-            }
+        context["entry_mode"] = cfg.entry_mode
+        context["base_margin_usdt"] = margin
         direction = -candle.signal
         qty = self.opening_qty("entry", candle.start, margin, estimate)
         if qty * estimate > self.exchange.max_notional:
             self.order_skipped("entry", candle.start, "max_notional",
                                requested=qty * estimate, maximum=self.exchange.max_notional)
             raise ValueError("100배 허용 명목가 한도 초과")
-        self.trade = Trade(self.settings.dump(), str(seed), direction, candle.start)
-        self.profit_boost_orders = {} if self.profit_boost_enabled else None
-        self.profit_boost_full_stop = False
+        self.trade = Trade(cfg.dump(), str(seed), direction, candle.start)
         await self.market("entry", qty, "BUY" if direction == 1 else "SELL", False, candle.start,
                           reason=context)
 
     async def add(self, candle_start, *, reason):
         seed, cfg, pos = D(self.trade.seed), self.config, self.position
-        cap = seed * cfg.margin_cap_pct / 100
+        cap = cfg.margin_cap(seed)
         remaining_margin = cap - pos.margin
         margin = min(pos.margin, remaining_margin)
         if margin <= 0 or "stop" in self.orders or self.trade.adds >= cfg.max_adds:

@@ -39,13 +39,16 @@ async def run(env, store):
         exchange = Bitget(session, env)
         telegram = Telegram(session, env)
         engine = Engine(exchange, store, telegram.notify)
-        logging.info("Profit boost setting at startup: %s", "on" if engine.profit_boost_enabled else "off")
         logging.info("Max reentries at startup: active=%d saved=%d mode=%s",
                      engine.config.max_reentries, engine.settings.max_reentries, engine.mode)
         for label, cfg in (("active", engine.config), ("saved", engine.settings)):
+            # The deployment log is public. Keep custom USDT amounts private.
+            entry = cfg.entry_pct
+            if cfg.entry_mode == "fixed":
+                entry = "fixed_default" if cfg.entry_usdt == Settings().entry_usdt else "fixed_custom"
             logging.info("Strategy %s entry=%s adds=%d add_roe=%s cap=%s stop=%s primary=%s fallback=%s",
-                         label, cfg.entry_pct, cfg.max_adds, cfg.add_loss_roe, cfg.margin_cap_pct,
-                         cfg.stop_kind, cfg.stop_roe, cfg.market_stop_roe)
+                         label, entry, cfg.max_adds, cfg.add_loss_roe,
+                         cfg.margin_cap_pct or cfg.max_margin_pct, cfg.stop_kind, cfg.stop_roe, cfg.market_stop_roe)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(engine.run())
             tasks.create_task(engine.timer())

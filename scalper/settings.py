@@ -1,13 +1,12 @@
 import os
 import sqlite3
 from dataclasses import asdict, dataclass, replace
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, getcontext
 import json
 from pathlib import Path
 
 
 D = Decimal
-PROFIT_BOOST_ROUNDS = 3
 
 
 @dataclass(frozen=True)
@@ -27,10 +26,19 @@ class Settings:
     slippage_bps: Decimal = D("2")
     stop_kind: str = "limit_market"
     max_reentries: int = 0
+    entry_mode: str = "fixed"
+    entry_usdt: Decimal = D("1.5")
+
+    def entry_margin(self, seed):
+        return self.entry_usdt if self.entry_mode == "fixed" else seed * self.entry_pct / 100
+
+    def margin_cap(self, seed):
+        return min(seed * self.max_margin_pct / 100, self.entry_margin(seed) * (2 ** self.max_adds))
 
     @property
     def margin_cap_pct(self):
-        return min(self.max_margin_pct, self.entry_pct * (2 ** self.max_adds))
+        # The effective fixed-mode cap in percent isn't known until entry.
+        return self.margin_cap(D(100)) if self.entry_mode == "pct" else None
 
     @classmethod
     def restore(cls, values, *, active=False):
@@ -44,6 +52,9 @@ class Settings:
                 values = {**values, **{k: defaults[k] for k in (
                     "entry_pct", "add_loss_roe", "max_adds", "stop_kind",
                     "stop_roe", "market_stop_roe")}}
+        # Legacy open trades were sized by percentage. Upgrade only future entries.
+        if "entry_mode" not in values:
+            values = {**values, "entry_mode": "pct" if active else cls().entry_mode}
         return cls().update(values)
 
     def update(self, changes):
@@ -57,6 +68,11 @@ class Settings:
                     raise ValueError(f"{key}는 0~{maximum} 사이의 정수로 입력해")
                 parsed[key] = int(raw)
                 continue
+            if key == "entry_mode":
+                if raw not in {"fixed", "pct"}:
+                    raise ValueError("entry_mode는 fixed 또는 pct로 입력해")
+                parsed[key] = raw
+                continue
             if key == "stop_kind":
                 if raw not in {"limit", "market", "limit_market"}:
                     raise ValueError("stop_kind는 limit, market, limit_market 중 하나로 입력해")
@@ -68,11 +84,23 @@ class Settings:
                 raise ValueError(f"잘못된 숫자: {key}") from None
             if not value.is_finite() or value.as_tuple().exponent < -8:
                 raise ValueError(f"지원하지 않는 숫자: {key}")
+            if key == "entry_usdt" and (value <= 0 or value.adjusted() >= getcontext().prec):
+                raise ValueError("고정 증거금은 0보다 큰 USDT 금액으로 입력해")
             parsed[key] = value
+        # A single sizing command sets both the value and mode. Snapshots carry both values.
+        if "entry_usdt" in parsed:
+            parsed.setdefault("entry_mode", "fixed")
+        elif "entry_pct" in parsed:
+            parsed.setdefault("entry_mode", "pct")
         updated = replace(self, **parsed)
-        if not (0 < updated.entry_pct <= updated.recovery_keep_pct < updated.max_margin_pct <= 100):
+        if not (0 < updated.recovery_keep_pct < updated.max_margin_pct <= 100):
+            raise ValueError("비중은 0 < 멘징 잔량 < 최대 비중 상한 ≤ 100 범위")
+        if not 0 < updated.entry_pct <= 100:
+            raise ValueError("첫 비중은 0보다 크고 100 이하여야 해")
+        if updated.entry_mode == "pct" and updated.entry_pct > updated.recovery_keep_pct:
             raise ValueError("비중은 0 < 첫 비중 ≤ 멘징 잔량 < 최대 비중 상한 ≤ 100 범위")
-        if updated.max_reentries and updated.recovery_keep_pct >= updated.margin_cap_pct:
+        if (updated.max_reentries and updated.margin_cap_pct is not None
+                and updated.recovery_keep_pct >= updated.margin_cap_pct):
             raise ValueError("재진입을 쓰려면 멘징 잔량이 물타기 후 최대 비중보다 작아야 해")
         if min(updated.volume, updated.first_roe, updated.rotation_roe,
                updated.runner_extra_roe) <= 0:

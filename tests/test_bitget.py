@@ -152,6 +152,9 @@ class BitgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bitget.max_notional, D(200000))
         self.assertEqual(self.bitget.tick, D(".05"))
         self.assertEqual(self.bitget.minimum_opening_quantity(D(45000)), D(".0002"))
+        self.assertEqual(self.bitget.opening_quantity(D("1.5"), D(45000)), D(".0033"))
+        with self.assertRaises(ValueError):
+            self.bitget.opening_quantity(D(".01"), D(45000))
 
     async def test_market_stream_dispatches_ticker_and_range_to_their_own_handlers(self):
         quote, candle, connection = AsyncMock(), AsyncMock(), AsyncMock()

@@ -3,7 +3,6 @@ import logging
 
 import aiohttp
 
-from .settings import PROFIT_BOOST_ROUNDS
 from .strategy import D, LEVERAGE, SYMBOL, roe_at
 
 
@@ -29,12 +28,13 @@ HELP_MESSAGE = TelegramHTML("""🤖 <b>BTCUSDT 봇 도움말</b>
 <code>/set volume 2000</code> — 1분봉 거래량 기준 2,000 BTC
 <code>/set add_loss_roe -105</code> — 손실 ROE −105% 이하에서 물타기
 <code>/set max_adds 5</code> — 최대 물타기 횟수 0~10회. 0이면 물타기 없이 첫 진입부터 손절 적용
-<code>/set entry_pct 0.3</code> — 첫 진입 증거금 0.3%
-<code>/set weights 0.3 10 1</code> — 첫 비중 0.3%, 상한 10%, 멘징 후 잔량 1%를 한 번에 변경
+<code>/set entry_usdt 1.5</code> — 첫 진입 증거금을 1.5 USDT로 고정 (기본)
+<code>/set entry_pct 0.3</code> — 시드의 0.3%로 전환
+<code>/set entry_mode fixed</code> / <code>/set entry_mode pct</code> — 저장한 고정금 / 비율로 전환
+<code>/set weights 0.3 10 1</code> — 비율로 전환하고 첫 비중 0.3%, 상한 10%, 멘징 후 잔량 1% 설정
 <code>/set max_margin_pct 10</code> — 최대 비중 상한 10%
 <code>/set recovery_keep_pct 1</code> — 멘징 후 남길 비중 1%
-<code>/set profit_boost on</code> / <code>/set profit_boost off</code> — 직전 순이익을 다음 첫 진입 증거금에 최대 3회 반영
-순손익이 0 이하면 기본 비중으로 진입. 3회 완료 또는 완전손절 시 기본 비중으로 초기화.
+고정금도 시드 대비 상한을 적용해. 첫 증거금이 상한이나 가용 증거금을 넘으면 진입을 건너뛰어.
 
 🎯 <b>익절과 손절</b>
 <code>/set first_roe 40</code> — 첫 비중 익절 +40% ROE
@@ -149,8 +149,13 @@ def account_status_message(wallet, available, position, quote):
     return TelegramHTML("\n".join(lines))
 
 
-def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_round=0, boost_pnl=None,
-                     boost_in_progress=False):
+def entry_label(values):
+    if values["entry_mode"] == "fixed":
+        return f"고정 {D(values['entry_usdt']).normalize():,f} USDT"
+    return f"{D(values['entry_pct']).normalize():,f}%"
+
+
+def settings_message(active, saved, *, mode, ready):
     def display(key, unit="", *, signed=False):
         def format_value(value):
             if key == "stop_kind":
@@ -168,21 +173,9 @@ def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_r
     fallback = ""
     if "limit_market" in (active["stop_kind"], saved["stop_kind"]):
         fallback = f"잔량 시장가 {display('market_stop_roe', '%', signed=True)} ROE 이하 · 청산 호가 기준\n"
-    boost = "수익금 증액 꺼짐"
-    if boost_enabled:
-        boost = "수익금 증액 켜짐"
-        if boost_in_progress:
-            if boost_round:
-                boost += f" · {boost_round}/{PROFIT_BOOST_ROUNDS}회차 진행 중"
-            boost += " · 다음 진입 증액은 정산 후 계산"
-        elif boost_round:
-            pnl = D(boost_pnl) if boost_pnl is not None else None
-            pnl_label = f"{pnl:+.4f} USDT" if pnl is not None else "미확인"
-            bonus = max(D(0), pnl or D(0))
-            boost += (f" · 다음 {boost_round}/{PROFIT_BOOST_ROUNDS}회차\n"
-                      f"직전 순손익 {pnl_label} · 가산 예정 +{bonus:.4f} USDT")
-        else:
-            boost += " · 다음 진입 기본 비중"
+    entry = entry_label(active)
+    if entry != entry_label(saved):
+        entry += f" → {entry_label(saved)} · 다음 타점부터"
     return TelegramHTML(
         f"⚙️ <b>{SYMBOL} 봇 설정</b>\n"
         f"{status} · {mode_label}\n"
@@ -190,8 +183,7 @@ def settings_message(active, saved, *, mode, ready, boost_enabled=False, boost_r
         "📊 <b>진입과 비중</b>\n"
         f"거래량 기준 {display('volume', ' BTC')} · 1분봉\n"
         f"손실 물타기 {display('add_loss_roe', '%', signed=True)} ROE 이하 · 최대 {display('max_adds', '회')}\n"
-        f"첫 진입 <b>{display('entry_pct', '%')}</b> · 최대 <b>{display('max_margin_pct', '%')}</b>\n"
-        f"{boost}\n\n"
+        f"첫 진입 <b>{entry}</b> · 최대 <b>{display('max_margin_pct', '%')}</b>\n\n"
         "🎯 <b>익절과 손절</b>\n"
         f"첫 비중 {display('first_roe', '%', signed=True)} ROE · "
         f"순환매 {display('rotation_roe', '%', signed=True)} ROE\n"

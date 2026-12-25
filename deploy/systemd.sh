@@ -95,9 +95,9 @@ if sudo -n systemctl restart "$service" && sudo -n systemctl is-active --quiet "
     if [[ -n "$invocation" ]]; then
         sudo -n journalctl -u "$service" "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat |
             awk '
-                / (Binance signal and Bitget market\/account streams are ready|Profit boost setting at startup: (on|off))$/ { print }
+                / Binance signal and Bitget market\/account streams are ready$/ { print }
                 / Max reentries at startup: active=[0-9]+ saved=[0-9]+ mode=(auto|entry_only)$/ { print }
-                / Strategy (active|saved) entry=[0-9.]+ adds=[0-9]+ add_roe=-[0-9.]+ cap=[0-9.]+ stop=(limit_market|limit|market) primary=-[0-9.]+ fallback=-[0-9.]+$/ { print }
+                / Strategy (active|saved) entry=([0-9.]+|fixed_default|fixed_custom) adds=[0-9]+ add_roe=-[0-9.]+ cap=[0-9.]+ stop=(limit_market|limit|market) primary=-[0-9.]+ fallback=-[0-9.]+$/ { print }
                 / WARNING / { warnings++ }
                 / (ERROR|CRITICAL) |Traceback \(most recent call last\)/ { errors++ }
                 END { printf "Startup warnings=%d errors=%d\n", warnings, errors }
